@@ -120,7 +120,7 @@ def select_runtime_profile(
         resolved_profile = DeploymentProfile.HOMELAB_BASE
 
     if allow_heavy_on_edge is None:
-        heavy_override = os.getenv("CERBERUS_ALLOW_HEAVY_EDGE", "").strip() in {
+        heavy_override = os.getenv("CERBERUS_ALLOW_HEAVY_EDGE", "").strip().lower() in {
             "1",
             "true",
             "yes",
@@ -147,7 +147,11 @@ def select_runtime_profile(
         else:
             if requested_services is not None:
                 req_set = {s.strip().lower() for s in requested_services}
-                blocked = req_set - set(LIGHTWEIGHT_EDGE_SERVICES)
+                blocked = (
+                    req_set
+                    - set(LIGHTWEIGHT_EDGE_SERVICES)
+                    - set(STATELESS_UTILITY_SERVICES)
+                )
                 if blocked:
                     advisory = (
                         f"Deferred heavy services {sorted(blocked)} to homelab_base "

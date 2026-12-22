@@ -5,16 +5,17 @@ from __future__ import annotations
 from typing import Any, Dict, Optional
 
 from fastapi import FastAPI, HTTPException
-from pydantic import BaseModel
+from pydantic import BaseModel, Field
 
 from cerberus.rate_budget import SlidingWindowRateBudget
 from cerberus.selector import RuntimeSelection, select_runtime_profile
+from services._http_guards import SecurityAndBodyLimitMiddleware
 
 
 class CheckBudgetRequest(BaseModel):
-    principal_id: str
+    principal_id: str = Field(min_length=1, max_length=128)
     prompt_text: str
-    requested_max_tokens: int = 256
+    requested_max_tokens: int = Field(default=256, ge=1, le=4096)
 
 
 def create_rate_budget_app(
@@ -26,7 +27,11 @@ def create_rate_budget_app(
         limiter if limiter is not None else SlidingWindowRateBudget()
     )
 
-    service = FastAPI(title="Kryptopyle Rate & Token Budget Service", version="0.3.0")
+    service = FastAPI(title="Kryptopyle Rate & Token Budget Service", version="0.3.1")
+    service.add_middleware(
+        SecurityAndBodyLimitMiddleware,
+        max_body_bytes=(active_sel.max_payload_bytes * 2) + 4096,
+    )
     service.state.selection = active_sel
     service.state.limiter = active_limiter
 
@@ -53,13 +58,20 @@ def create_rate_budget_app(
                     f"({active_sel.max_payload_bytes} bytes)"
                 ),
             )
-        decision = active_limiter.check_and_consume(
-            principal_id=req.principal_id,
-            prompt_text=req.prompt_text,
-            requested_max_tokens=req.requested_max_tokens,
-        )
+        try:
+            decision = active_limiter.check_and_consume(
+                principal_id=req.principal_id,
+                prompt_text=req.prompt_text,
+                requested_max_tokens=req.requested_max_tokens,
+            )
+        except ValueError as exc:
+            raise HTTPException(status_code=400, detail=str(exc)) from exc
         if not decision.allowed:
-            raise HTTPException(status_code=429, detail=decision.to_dict())
+            raise HTTPException(
+                status_code=429,
+                detail=decision.to_dict(),
+                headers={"Retry-After": str(active_limiter.window_seconds)},
+            )
         return decision.to_dict()
 
     return service

@@ -2,13 +2,19 @@
 
 from __future__ import annotations
 
+import binascii
+import copy
+import hashlib
+import json
 import os
 import secrets
+import threading
 import time
+from collections import OrderedDict
 from typing import Any, Dict, Optional, Tuple
 
 from fastapi import FastAPI, HTTPException
-from pydantic import BaseModel
+from pydantic import BaseModel, Field
 
 from cerberus.crypto import (
     UntrustedAgentError,
@@ -17,11 +23,17 @@ from cerberus.crypto import (
     wrap_with_session,
 )
 from cerberus.interfaces import TrustProvider, VaultBackend
-from cerberus.routing import ingest_and_route
+from cerberus.routing import build_scoped_view, ingest_and_route
 from cerberus.sanitizer import QuarantineError
 from cerberus.selector import RuntimeSelection, select_runtime_profile
+from services._http_guards import SecurityAndBodyLimitMiddleware
 
 TTL_SECONDS = 60
+_DEFAULT_MAX_ENTRIES = 4096
+
+
+def _env_truthy(name: str) -> bool:
+    return os.getenv(name, "").strip().lower() in {"1", "true", "yes"}
 
 
 class IngestRequest(BaseModel):
@@ -29,13 +41,13 @@ class IngestRequest(BaseModel):
 
 
 class WrapRequest(BaseModel):
-    ingest_id: str
-    agent_pub_b64: str
-    cipher: Optional[str] = None
+    ingest_id: str = Field(min_length=1, max_length=128)
+    agent_pub_b64: str = Field(min_length=1, max_length=128)
+    cipher: Optional[str] = Field(default=None, max_length=32)
 
 
 class EnvFingerprintTrustProvider:
-    """Default Phase 1 trust provider reading pinned SHA-256 fingerprints from env."""
+    """Fail-closed Phase 1 trust provider reading pinned SHA-256 fingerprints from env."""
 
     def _trusted_map(self) -> Dict[str, str]:
         fps: Dict[str, str] = {}
@@ -50,48 +62,90 @@ class EnvFingerprintTrustProvider:
         self, agent_id: str, agent_pub_b64: str
     ) -> Optional[Tuple[str, ...]]:
         trusted = self._trusted_map()
-        require_pinned = os.getenv("CERBERUS_REQUIRE_PINNED_FP", "").strip() == "1"
-        if not trusted and not require_pinned:
-            return None
+        require_pinned = _env_truthy("CERBERUS_REQUIRE_PINNED_FP")
+        allow_dev_unpinned = _env_truthy("CERBERUS_ALLOW_UNPINNED_DEV")
 
+        # Validate public key encoding & low-order point checks unconditionally
         fp = public_key_fingerprint(agent_pub_b64)
-        expected_fp = trusted.get(agent_id.lower())
-        if not expected_fp or not secrets.compare_digest(fp, expected_fp.lower()):
+
+        # Fail closed by default unless explicit dev opt-in is set and strict pinning is off
+        if not trusted:
+            if allow_dev_unpinned and not require_pinned:
+                return None
+            raise UntrustedAgentError(
+                "No trusted agent fingerprints configured (set TRUSTED_FP_<AGENT>)"
+            )
+
+        expected_fp = trusted.get(agent_id.strip().lower())
+        if not expected_fp or not secrets.compare_digest(
+            fp.encode("utf-8"), expected_fp.lower().encode("utf-8")
+        ):
             raise UntrustedAgentError(
                 f"Untrusted public key fingerprint for agent '{agent_id}'"
             )
         return None
 
 
-class InMemoryTTLVault:
-    """Default Phase 1 ephemeral 60s TTL in-memory vault."""
+def _compute_entry_hash(result: Dict[str, Any]) -> str:
+    payload = {
+        "run_tag": result.get("run_tag"),
+        "sanitized_text": result.get("sanitized_text"),
+        "vault": result.get("vault"),
+        "kinds": result.get("kinds"),
+    }
+    raw = json.dumps(payload, sort_keys=True, separators=(",", ":")).encode("utf-8")
+    return hashlib.sha256(raw).hexdigest()
 
-    def __init__(self) -> None:
-        self.entries: Dict[str, Dict[str, Any]] = {}
+
+class InMemoryTTLVault:
+    """Thread-safe, bounded-LRU, integrity-checked ephemeral 60s TTL in-memory vault."""
+
+    def __init__(self, max_entries: int = _DEFAULT_MAX_ENTRIES) -> None:
+        self.max_entries = max(1, int(max_entries))
+        self.entries: OrderedDict[str, Dict[str, Any]] = OrderedDict()
+        self._lock = threading.RLock()
+        self.lru_evictions: int = 0
 
     def purge_expired(self) -> None:
-        now = time.time()
-        expired_keys = [k for k, v in self.entries.items() if v["expires_at"] <= now]
-        for k in expired_keys:
-            self.entries.pop(k, None)
+        with self._lock:
+            now = time.monotonic()
+            expired_keys = [k for k, v in self.entries.items() if v["expires_at"] <= now]
+            for k in expired_keys:
+                self.entries.pop(k, None)
 
     def ingest(self, text: str, ttl_seconds: int = TTL_SECONDS) -> Dict[str, Any]:
-        self.purge_expired()
+        if isinstance(ttl_seconds, bool) or int(ttl_seconds) <= 0:
+            raise ValueError("ttl_seconds must be a positive integer")
         result = ingest_and_route(text)
         if result["quarantined"]:
             raise QuarantineError(result["reason"] or "Canary trap triggered")
 
         ingest_id = secrets.token_urlsafe(16)
-        self.entries[ingest_id] = {
-            "expires_at": time.time() + ttl_seconds,
-            "result": result,
-        }
+        integrity_hash = _compute_entry_hash(result)
+        with self._lock:
+            self.purge_expired()
+            while len(self.entries) >= self.max_entries:
+                self.entries.popitem(last=False)
+                self.lru_evictions += 1
+            self.entries[ingest_id] = {
+                "expires_at": time.monotonic() + int(ttl_seconds),
+                "integrity_hash": integrity_hash,
+                "result": result,
+            }
         return {
             "ingest_id": ingest_id,
             "run_tag": result["run_tag"],
             "sanitized_text": result["sanitized_text"],
-            "ttl_seconds": ttl_seconds,
+            "ttl_seconds": int(ttl_seconds),
         }
+
+    def remaining_ttl(self, ingest_id: str) -> int:
+        with self._lock:
+            entry = self.entries.get(ingest_id)
+            if entry is None:
+                return 0
+            rem = int(entry["expires_at"] - time.monotonic())
+            return max(0, rem)
 
     def resolve_view(
         self,
@@ -99,15 +153,38 @@ class InMemoryTTLVault:
         agent_id: str,
         allowed_kinds_override: Optional[Tuple[str, ...]] = None,
     ) -> Any:
-        self.purge_expired()
-        entry = self.entries.get(ingest_id)
-        if entry is None:
-            raise KeyError("Ingest ID not found or expired")
+        norm_agent = agent_id.strip().lower()
+        with self._lock:
+            self.purge_expired()
+            entry = self.entries.get(ingest_id)
+            if entry is None:
+                raise KeyError("Ingest ID not found or expired")
+            self.entries.move_to_end(ingest_id)
 
-        scoped_views = entry["result"]["scoped_views"]
-        if agent_id not in scoped_views:
-            raise LookupError(f"Unknown agent '{agent_id}'")
-        return scoped_views[agent_id]
+            res = entry["result"]
+            expected_hash = entry.get("integrity_hash", "")
+            if expected_hash and not secrets.compare_digest(
+                _compute_entry_hash(res).encode("utf-8"),
+                expected_hash.encode("utf-8"),
+            ):
+                self.entries.pop(ingest_id, None)
+                raise PermissionError("Vault entry integrity check failed")
+
+            if allowed_kinds_override is not None:
+                return build_scoped_view(
+                    agent_id=norm_agent,
+                    raw_text=res["raw_text"],
+                    run_tag=res["run_tag"],
+                    spans=res["spans"],
+                    vault=res["vault"],
+                    kinds=res["kinds"],
+                    allowed_kinds=allowed_kinds_override,
+                )
+
+            scoped_views = res["scoped_views"]
+            if norm_agent not in scoped_views:
+                raise LookupError(f"Unknown agent '{norm_agent}'")
+            return copy.deepcopy(scoped_views[norm_agent])
 
 
 def create_broker_app(
@@ -124,7 +201,11 @@ def create_broker_app(
         selection if selection is not None else select_runtime_profile()
     )
 
-    service = FastAPI(title="Kryptopyle Key-Wrap Broker", version="0.3.0")
+    service = FastAPI(title="Kryptopyle Key-Wrap Broker", version="0.3.1")
+    service.add_middleware(
+        SecurityAndBodyLimitMiddleware,
+        max_body_bytes=(active_sel.max_payload_bytes * 2) + 4096,
+    )
     service.state.vault = active_vault
     service.state.trust_provider = active_trust
     service.state.selection = active_sel
@@ -165,11 +246,14 @@ def create_broker_app(
         try:
             return active_vault.ingest(req.text, ttl_seconds=ttl_seconds)
         except QuarantineError as exc:
-            raise HTTPException(status_code=403, detail=str(exc)) from exc
+            raise HTTPException(
+                status_code=403, detail="Input quarantined by security policy"
+            ) from exc
 
     @service.post("/wrap/{agent_id}")
     def wrap_for_agent(agent_id: str, req: WrapRequest) -> Dict[str, Any]:
         _enforce_edge_service_gate()
+        norm_agent = agent_id.strip().lower()
         try:
             chosen_cipher = active_sel.negotiate_cipher(req.cipher)
         except ValueError as exc:
@@ -178,14 +262,16 @@ def create_broker_app(
             raise HTTPException(status_code=403, detail=str(exc)) from exc
 
         try:
-            lease_scopes = active_trust.verify_agent(agent_id, req.agent_pub_b64)
+            lease_scopes = active_trust.verify_agent(norm_agent, req.agent_pub_b64)
         except UntrustedAgentError as exc:
             raise HTTPException(status_code=403, detail=str(exc)) from exc
+        except (ValueError, binascii.Error) as exc:
+            raise HTTPException(status_code=400, detail=str(exc)) from exc
 
         try:
             view = active_vault.resolve_view(
                 req.ingest_id,
-                agent_id,
+                norm_agent,
                 allowed_kinds_override=lease_scopes,
             )
         except KeyError as exc:
@@ -197,13 +283,22 @@ def create_broker_app(
         except PermissionError as exc:
             raise HTTPException(status_code=403, detail=str(exc)) from exc
 
-        session = create_batch_session(
-            agent_id=agent_id,
-            agent_pub_b64=req.agent_pub_b64,
-            trusted_fingerprints=None,
-            ttl_seconds=ttl_seconds,
-            cipher=chosen_cipher,
-        )
+        effective_ttl = ttl_seconds
+        if hasattr(active_vault, "remaining_ttl"):
+            rem = int(active_vault.remaining_ttl(req.ingest_id))  # type: ignore[attr-defined]
+            if rem > 0:
+                effective_ttl = max(1, min(ttl_seconds, rem))
+
+        try:
+            session = create_batch_session(
+                agent_id=norm_agent,
+                agent_pub_b64=req.agent_pub_b64,
+                trusted_fingerprints=None,
+                ttl_seconds=effective_ttl,
+                cipher=chosen_cipher,
+            )
+        except (ValueError, binascii.Error) as exc:
+            raise HTTPException(status_code=400, detail=str(exc)) from exc
         return wrap_with_session(session, view)
 
     return service

@@ -1,4 +1,4 @@
-name: Cerberus Security & Eval Gate
+name: Kryptopyle Security & Eval Gate
 
 on:
   push:
@@ -6,17 +6,33 @@ on:
   pull_request:
     branches: [main]
 
+permissions:
+  contents: read
+
 jobs:
   core-crypto-and-canary-tests:
     runs-on: ubuntu-latest
+    timeout-minutes: 10
     steps:
       - name: Checkout SHA-256 repo
         env:
           GH_TOKEN: ${{ github.token }}
-        run: git clone --depth 1 --branch "${{ github.ref_name }}" "https://x-access-token:${GH_TOKEN}@github.com/${{ github.repository }}.git" .
+          TARGET_REF: ${{ github.ref }}
+          REPO_SLUG: ${{ github.repository }}
+        run: |
+          AUTH_B64=$(printf 'x-access-token:%s' "$GH_TOKEN" | base64 | tr -d '\n')
+          git init --object-format=sha256 .
+          git -c "http.https://github.com/.extraheader=AUTHORIZATION: basic ${AUTH_B64}" \
+            fetch --depth 1 "https://github.com/${REPO_SLUG}.git" "${TARGET_REF}"
+          git checkout --detach FETCH_HEAD
       - uses: actions/setup-python@v5
         with:
           python-version: "3.12"
       - run: pip install -r requirements.txt
       - run: python3 cerberus_core.py
       - run: python3 test_broker_api.py
+      - name: Validate Docker Compose syntax
+        env:
+          TRUSTED_FP_NET_TRIAGE: "0000000000000000000000000000000000000000000000000000000000000000"
+          NET_TRIAGE_PRIV_B64: "AAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAA="
+        run: docker compose config --quiet

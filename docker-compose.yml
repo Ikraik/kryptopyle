@@ -1,32 +1,56 @@
+x-service-hardening: &service_hardening
+  read_only: true
+  tmpfs:
+    - /tmp:size=32m,noexec,nosuid
+  cap_drop:
+    - ALL
+  security_opt:
+    - no-new-privileges:true
+  pids_limit: 128
+  mem_limit: 256m
+
 services:
   sanitizer:
+    <<: *service_hardening
     build:
       context: .
       dockerfile: services/sanitizer/Dockerfile
     environment:
       - CERBERUS_PROFILE=${CERBERUS_PROFILE:-homelab_base}
       - CERBERUS_ALLOW_HEAVY_EDGE=${CERBERUS_ALLOW_HEAVY_EDGE:-0}
+    healthcheck:
+      test: ["CMD", "python", "-c", "import urllib.request; urllib.request.urlopen('http://127.0.0.1:8001/healthz', timeout=2)"]
+      interval: 15s
+      timeout: 3s
+      retries: 3
     networks:
       - cerberus_internal
 
   broker:
+    <<: *service_hardening
+    mem_limit: 512m
     build:
       context: .
       dockerfile: services/broker/Dockerfile
     environment:
       - CERBERUS_PROFILE=${CERBERUS_PROFILE:-homelab_base}
       - CERBERUS_ALLOW_HEAVY_EDGE=${CERBERUS_ALLOW_HEAVY_EDGE:-0}
-      - CERBERUS_MASTER_KEY_B64=${CERBERUS_MASTER_KEY_B64:-}
+      - CERBERUS_REQUIRE_PINNED_FP=${CERBERUS_REQUIRE_PINNED_FP:-1}
       - TRUSTED_FP_NET_TRIAGE=${TRUSTED_FP_NET_TRIAGE:-}
       - TRUSTED_FP_HR_COMPLIANCE=${TRUSTED_FP_HR_COMPLIANCE:-}
     ports:
-      - "8000:8000"
-    depends_on:
-      - sanitizer
+      - "127.0.0.1:8000:8000"
+    healthcheck:
+      test: ["CMD", "python", "-c", "import urllib.request; urllib.request.urlopen('http://127.0.0.1:8000/healthz', timeout=2)"]
+      interval: 15s
+      timeout: 3s
+      retries: 3
     networks:
+      - broker_ingress
       - cerberus_internal
 
   net_triage:
+    <<: *service_hardening
     build:
       context: .
       dockerfile: services/workers/net_triage/Dockerfile
@@ -35,47 +59,74 @@ services:
       - CERBERUS_PROFILE=${CERBERUS_PROFILE:-homelab_base}
       - NET_TRIAGE_PRIV_B64=${NET_TRIAGE_PRIV_B64:-}
     depends_on:
-      - broker
+      broker:
+        condition: service_healthy
     networks:
       - cerberus_internal
 
   artifact_scanner:
+    <<: *service_hardening
     build:
       context: .
       dockerfile: services/artifact_scanner/Dockerfile
     environment:
       - CERBERUS_PROFILE=${CERBERUS_PROFILE:-homelab_base}
+    healthcheck:
+      test: ["CMD", "python", "-c", "import urllib.request; urllib.request.urlopen('http://127.0.0.1:8002/healthz', timeout=2)"]
+      interval: 15s
+      timeout: 3s
+      retries: 3
     networks:
       - cerberus_internal
 
   egress_filter:
+    <<: *service_hardening
     build:
       context: .
       dockerfile: services/egress_filter/Dockerfile
     environment:
       - CERBERUS_PROFILE=${CERBERUS_PROFILE:-homelab_base}
+    healthcheck:
+      test: ["CMD", "python", "-c", "import urllib.request; urllib.request.urlopen('http://127.0.0.1:8003/healthz', timeout=2)"]
+      interval: 15s
+      timeout: 3s
+      retries: 3
     networks:
       - cerberus_internal
 
   rag_guard:
+    <<: *service_hardening
     build:
       context: .
       dockerfile: services/rag_guard/Dockerfile
     environment:
       - CERBERUS_PROFILE=${CERBERUS_PROFILE:-homelab_base}
+    healthcheck:
+      test: ["CMD", "python", "-c", "import urllib.request; urllib.request.urlopen('http://127.0.0.1:8004/healthz', timeout=2)"]
+      interval: 15s
+      timeout: 3s
+      retries: 3
     networks:
       - cerberus_internal
 
   rate_budget:
+    <<: *service_hardening
     build:
       context: .
       dockerfile: services/rate_budget/Dockerfile
     environment:
       - CERBERUS_PROFILE=${CERBERUS_PROFILE:-homelab_base}
+    healthcheck:
+      test: ["CMD", "python", "-c", "import urllib.request; urllib.request.urlopen('http://127.0.0.1:8005/healthz', timeout=2)"]
+      interval: 15s
+      timeout: 3s
+      retries: 3
     networks:
       - cerberus_internal
 
 networks:
+  broker_ingress:
+    driver: bridge
   cerberus_internal:
     driver: bridge
     internal: true

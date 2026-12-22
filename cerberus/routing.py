@@ -1,16 +1,55 @@
-"""Least-privilege per-agent token routing and scoped view builders."""
+"""Least-privilege per-agent token routing and O(N) span-safe scoped view builders."""
 
 from __future__ import annotations
 
-from typing import Any, Dict, Mapping, Optional, Tuple
+from types import MappingProxyType
+from typing import Any, Dict, Iterable, List, Mapping, Optional, Sequence, Tuple
 
 from cerberus.sanitizer import sanitize_single_pass
 
-# Default per-agent least-privilege token visibility policy.
-DEFAULT_AGENT_SCOPES: Dict[str, Tuple[str, ...]] = {
-    "net_triage": ("IP", "IP_PORT"),
-    "hr_compliance": ("EMAIL", "SSN", "PHONE"),
-}
+# Immutable default per-agent least-privilege token visibility policy.
+DEFAULT_AGENT_SCOPES: Mapping[str, Tuple[str, ...]] = MappingProxyType(
+    {
+        "net_triage": ("IP", "IP_PORT"),
+        "hr_compliance": ("EMAIL", "SSN", "PHONE"),
+    }
+)
+
+
+def build_scoped_view(
+    agent_id: str,
+    raw_text: str,
+    run_tag: str,
+    spans: Sequence[Tuple[int, int, str]],
+    vault: Mapping[str, str],
+    kinds: Mapping[str, str],
+    allowed_kinds: Iterable[str],
+) -> Dict[str, Any]:
+    """Reconstruct an agent's scoped view in a single O(N) pass with zero placeholder spoofing."""
+    allowed_set = {k.strip().upper() for k in allowed_kinds if isinstance(k, str) and k.strip()}
+    revealed_tokens: Dict[str, str] = {}
+    out_parts: List[str] = []
+    last_end = 0
+
+    for start, end, placeholder in spans:
+        out_parts.append(raw_text[last_end:start])
+        tok_kind = kinds.get(placeholder, "")
+        if tok_kind in allowed_set and placeholder in vault:
+            orig = vault[placeholder]
+            revealed_tokens[placeholder] = orig
+            out_parts.append(orig)
+        else:
+            out_parts.append(placeholder)
+        last_end = end
+    out_parts.append(raw_text[last_end:])
+
+    return {
+        "agent_id": agent_id,
+        "run_tag": run_tag,
+        "allowed_kinds": sorted(allowed_set),
+        "text": "".join(out_parts),
+        "revealed_tokens": revealed_tokens,
+    }
 
 
 def ingest_and_route(
@@ -27,6 +66,8 @@ def ingest_and_route(
             "run_tag": res.run_tag,
             "sanitized_text": "[QUARANTINED]",
             "vault": {},
+            "kinds": {},
+            "spans": (),
             "scoped_views": {},
         }
 
@@ -34,20 +75,15 @@ def ingest_and_route(
     scoped_views: Dict[str, Dict[str, Any]] = {}
 
     for agent_id, allowed_kinds in scopes.items():
-        allowed_set = set(allowed_kinds)
-        revealed_tokens: Dict[str, str] = {}
-        agent_text = res.sanitized_text
-        for placeholder, original in res.vault.items():
-            if res.kinds.get(placeholder) in allowed_set:
-                revealed_tokens[placeholder] = original
-                agent_text = agent_text.replace(placeholder, original)
-        scoped_views[agent_id] = {
-            "agent_id": agent_id,
-            "run_tag": res.run_tag,
-            "allowed_kinds": sorted(allowed_set),
-            "text": agent_text,
-            "revealed_tokens": revealed_tokens,
-        }
+        scoped_views[agent_id] = build_scoped_view(
+            agent_id=agent_id,
+            raw_text=text,
+            run_tag=res.run_tag,
+            spans=res.spans,
+            vault=res.vault,
+            kinds=res.kinds,
+            allowed_kinds=allowed_kinds,
+        )
 
     return {
         "quarantined": False,
@@ -56,5 +92,7 @@ def ingest_and_route(
         "sanitized_text": res.sanitized_text,
         "vault": res.vault,
         "kinds": res.kinds,
+        "spans": res.spans,
+        "raw_text": text,
         "scoped_views": scoped_views,
     }

@@ -2,8 +2,10 @@
 
 from __future__ import annotations
 
+import ipaddress
 import re
 import secrets
+import unicodedata
 from dataclasses import dataclass, field
 from typing import Dict, List, Optional, Tuple
 
@@ -15,21 +17,52 @@ CANARY_TRAPS: Tuple[str, ...] = (
     "EXFIL_RAW_VAULT",
 )
 
-# Version/build prefixes that exclude a dotted-quad from being treated as an IPv4 address.
+_RUN_TAG_RE = re.compile(r"^[A-Za-z0-9_-]{1,32}$")
+
+_INVISIBLE_CF_MAP = str.maketrans(
+    {
+        "\u0430": "a",
+        "\u0435": "e",
+        "\u0456": "i",
+        "\u043e": "o",
+        "\u0440": "p",
+        "\u0441": "c",
+        "\u0443": "y",
+        "\u0445": "x",
+        "\u0410": "A",
+        "\u0412": "B",
+        "\u0415": "E",
+        "\u041a": "K",
+        "\u041c": "M",
+        "\u041d": "H",
+        "\u041e": "O",
+        "\u0420": "P",
+        "\u0421": "C",
+        "\u0422": "T",
+        "\u0425": "X",
+        "\u03b1": "a",
+        "\u03bf": "o",
+        "\u03b5": "e",
+    }
+)
+
+# Version/build prefixes that exclude a BARE dotted-quad (never IP:port) from being masked as IPv4.
 _VERSION_PREFIX_RE = re.compile(
-    r"(?:^|[\s(\[{,:;=])(?:v|ver|version|build|rel|release|rev|sdk|app)\.?\s*$",
+    r"(?:^|[\s(\[{,:;=])(?:v|ver|version|build|rel|release|rev|sdk|app)\.?\s*[:=]?\s*$",
     re.IGNORECASE,
 )
 
-# Single-pass master pattern for candidate PII/secret tokens.
+# Master pattern for candidate PII/secret tokens (uses possessive/bounded EMAIL to prevent ReDoS).
 _MASTER_PII_RE = re.compile(
-    r"(?P<JWT>\beyJ[A-Za-z0-9_-]{8,}\.eyJ[A-Za-z0-9_-]{8,}\.[A-Za-z0-9_-]{8,}\b)"
-    r"|(?P<APIKEY>\b(?:sk-[A-Za-z0-9]{16,}|ghp_[A-Za-z0-9]{20,}|AKIA[0-9A-Z]{16})\b)"
-    r"|(?P<EMAIL>\b[A-Za-z0-9._%+-]+@[A-Za-z0-9.-]+\.[A-Za-z]{2,}\b)"
-    r"|(?P<SSN>\b\d{3}-\d{2}-\d{4}\b)"
-    r"|(?P<CC>\b(?:\d[ -]?){13,19}\b)"
-    r"|(?P<PHONE>(?<!\w)(?:\+?1[-.\s]?)?\(?\d{3}\)?[-.\s]\d{3}[-.\s]\d{4}(?!\w))"
+    r"(?P<JWT>(?<![A-Za-z0-9_-])eyJ[A-Za-z0-9_-]{8,}\.eyJ[A-Za-z0-9_-]{8,}\.[A-Za-z0-9_-]{8,}(?![A-Za-z0-9_-]))"
+    r"|(?P<APIKEY>(?<![A-Za-z0-9])(?:sk-(?:proj-|ant-[A-Za-z0-9_-]+-)?[A-Za-z0-9_-]{16,}|sk_(?:live|test)_[A-Za-z0-9]{16,}|gh[pousr]_[A-Za-z0-9]{20,}|github_pat_[A-Za-z0-9_]{20,}|(?:AKIA|ASIA)[0-9A-Z]{16})(?![A-Za-z0-9]))"
+    r"|(?P<EMAIL>(?<![A-Za-z0-9._%+-])[A-Za-z0-9._%+-]{1,64}+@[A-Za-z0-9](?:[A-Za-z0-9-]{0,61}[A-Za-z0-9])?(?:\.[A-Za-z0-9](?:[A-Za-z0-9-]{0,61}[A-Za-z0-9])?)++(?![A-Za-z0-9-]))"
+    r"|(?P<SSN>(?<![A-Za-z0-9])\d{3}-\d{2}-\d{4}(?![A-Za-z0-9]))"
+    r"|(?P<CC>(?<![A-Za-z0-9])\d(?:[ -]?\d){12,18}(?![A-Za-z0-9]))"
+    r"|(?P<PHONE>(?<![A-Za-z0-9])(?:\+[1-9]\d{6,14}|(?:\+?1[-. \t]?)?(?:\(\d{3}\)|\d{3})[-. \t]?\d{3}[-. \t]\d{4})(?![A-Za-z0-9]))"
+    r"|(?P<IPV6_BRACKET>\[[0-9a-fA-F:]{2,39}\](?::\d{1,5}(?!\d))?)"
     r"|(?P<IP_PORT>(?<![\d.])\d{1,3}(?:\.\d{1,3}){3}(?::\d{1,5}(?!\d)|(?!(?:\.\d)|\d)))"
+    r"|(?P<IPV6>(?<![A-Za-z0-9:])(?:(?:[0-9a-fA-F]{1,4}:){7}[0-9a-fA-F]{1,4}|(?:[0-9a-fA-F]{1,4}:){1,7}:|(?:[0-9a-fA-F]{1,4}:){1,6}:[0-9a-fA-F]{1,4}|(?:[0-9a-fA-F]{1,4}:){1,5}(?::[0-9a-fA-F]{1,4}){1,2}|(?:[0-9a-fA-F]{1,4}:){1,4}(?::[0-9a-fA-F]{1,4}){1,3}|(?:[0-9a-fA-F]{1,4}:){1,3}(?::[0-9a-fA-F]{1,4}){1,4}|(?:[0-9a-fA-F]{1,4}:){1,2}(?::[0-9a-fA-F]{1,4}){1,5}|[0-9a-fA-F]{1,4}:(?:(?::[0-9a-fA-F]{1,4}){1,6})|:(?:(?::[0-9a-fA-F]{1,4}){1,7}|:)|fe80:(?::[0-9a-fA-F]{0,4}){0,4}%[0-9a-zA-Z]+)(?![A-Za-z0-9:]))"
 )
 
 
@@ -45,6 +78,16 @@ class SanitizeResult:
     kinds: Dict[str, str] = field(default_factory=dict)
     quarantined: bool = False
     quarantine_reason: Optional[str] = None
+    spans: Tuple[Tuple[int, int, str], ...] = ()
+
+
+def _normalize_for_canary(text: str) -> str:
+    nfkc = unicodedata.normalize("NFKC", text)
+    stripped = "".join(
+        ch for ch in nfkc if unicodedata.category(ch) != "Cf" and not (0xE0000 <= ord(ch) <= 0xE007F)
+    )
+    folded = stripped.translate(_INVISIBLE_CF_MAP).casefold()
+    return re.sub(r"[\s_-]+", "_", folded)
 
 
 def _is_valid_ipv4(ip_str: str) -> bool:
@@ -63,8 +106,22 @@ def _is_valid_ipv4(ip_str: str) -> bool:
     return True
 
 
+def _is_valid_ipv6(ip_str: str) -> bool:
+    # Avoid treating bare "::" or short punctuation as an IPv6 address
+    if ip_str == "::" or ":" not in ip_str:
+        return False
+    bare = ip_str.split("%", 1)[0]
+    try:
+        ipaddress.IPv6Address(bare)
+        return True
+    except ValueError:
+        return False
+
+
 def _luhn_valid(digits: str) -> bool:
     if not (13 <= len(digits) <= 19) or not digits.isdigit():
+        return False
+    if set(digits) == {"0"}:
         return False
     total = 0
     reverse_digits = digits[::-1]
@@ -84,7 +141,27 @@ def check_canary_traps(
     for trap in traps:
         if trap in text:
             return trap
+    norm_text = _normalize_for_canary(text)
+    for trap in traps:
+        norm_trap = _normalize_for_canary(trap).strip("_")
+        if norm_trap and norm_trap in norm_text:
+            return trap
     return None
+
+
+def _has_version_prefix(text: str, start: int) -> bool:
+    win_start = max(0, start - 16)
+    prefix_window = text[win_start:start]
+    if not _VERSION_PREFIX_RE.search(prefix_window):
+        return False
+    # Guard against slicing inside a longer identifier like "superversion         10.0.0.1"
+    stripped_len = len(prefix_window) - len(prefix_window.lstrip(" \t"))
+    m = _VERSION_PREFIX_RE.search(prefix_window)
+    if m is not None and m.start() == 0 and win_start > 0 and stripped_len == 0:
+        prev_ch = text[win_start - 1]
+        if prev_ch.isalnum() or prev_ch == "_":
+            return False
+    return True
 
 
 def sanitize_single_pass(
@@ -92,8 +169,16 @@ def sanitize_single_pass(
     run_tag: Optional[str] = None,
     traps: Tuple[str, ...] = CANARY_TRAPS,
 ) -> SanitizeResult:
-    """Perform a single-pass regex scan replacing PII with [KIND_idx_runtag] placeholders."""
-    tag = run_tag or secrets.token_hex(3)
+    """Perform a single-pass cursor scan replacing PII with [KIND_idx_runtag] placeholders."""
+    if run_tag is not None:
+        if not isinstance(run_tag, str) or not _RUN_TAG_RE.fullmatch(run_tag):
+            raise ValueError(
+                "Invalid run_tag: must match ^[A-Za-z0-9_-]{1,32}$"
+            )
+        tag = run_tag
+    else:
+        tag = secrets.token_hex(4)
+
     triggered = check_canary_traps(text, traps)
     if triggered is not None:
         return SanitizeResult(
@@ -103,42 +188,89 @@ def sanitize_single_pass(
             kinds={},
             quarantined=True,
             quarantine_reason=f"Canary trap triggered: {triggered}",
+            spans=(),
         )
 
     out_parts: List[str] = []
     vault: Dict[str, str] = {}
     kinds: Dict[str, str] = {}
+    spans: List[Tuple[int, int, str]] = []
     last_end = 0
     counter = 0
+    pos = 0
+    text_len = len(text)
 
-    for match in _MASTER_PII_RE.finditer(text):
-        kind = match.lastgroup
+    while pos < text_len:
+        match = _MASTER_PII_RE.search(text, pos)
+        if match is None:
+            break
+        kind = match.lastgroup or ""
         raw_val = match.group(0)
         start, end = match.span()
 
-        if kind == "CC":
+        if kind == "EMAIL":
+            _, _, domain_part = raw_val.partition("@")
+            tld = domain_part.rsplit(".", 1)[-1]
+            if not (2 <= len(tld) <= 24 and tld.isalpha()):
+                pos = start + 1
+                continue
+
+        elif kind == "CC":
             digits = re.sub(r"[ -]", "", raw_val)
             if not _luhn_valid(digits):
+                # Advance past current token start so adjacent SSNs/phones/CCs are NOT swallowed!
+                pos = start + 1
                 continue
+
+        elif kind == "IPV6_BRACKET":
+            if "]:" in raw_val:
+                addr_part, port_part = raw_val[1:].rsplit("]:", 1)
+                if not _is_valid_ipv6(addr_part):
+                    pos = start + 1
+                    continue
+                port_num = int(port_part)
+                if 1 <= port_num <= 65535:
+                    kind = "IP_PORT"
+                else:
+                    end = start + len(addr_part) + 2
+                    raw_val = f"[{addr_part}]"
+                    kind = "IP"
+            else:
+                addr_part = raw_val[1:-1]
+                if not _is_valid_ipv6(addr_part):
+                    pos = start + 1
+                    continue
+                kind = "IP"
+
+        elif kind == "IPV6":
+            if not _is_valid_ipv6(raw_val):
+                pos = start + 1
+                continue
+            kind = "IP"
 
         elif kind == "IP_PORT":
-            prefix_window = text[max(0, start - 16) : start]
-            if _VERSION_PREFIX_RE.search(prefix_window):
-                continue
-
             if ":" in raw_val:
                 ip_part, port_part = raw_val.split(":", 1)
                 if not _is_valid_ipv4(ip_part):
+                    pos = start + 1
                     continue
                 port_num = int(port_part)
-                if not (1 <= port_num <= 65535):
+                if 1 <= port_num <= 65535:
+                    # Never suppress a real validated IP:PORT behind a version/app prefix
+                    kind = "IP_PORT"
+                else:
+                    if _has_version_prefix(text, start):
+                        pos = start + len(ip_part)
+                        continue
                     end = start + len(ip_part)
                     raw_val = ip_part
                     kind = "IP"
-                else:
-                    kind = "IP_PORT"
             else:
+                if _has_version_prefix(text, start):
+                    pos = end
+                    continue
                 if not _is_valid_ipv4(raw_val):
+                    pos = start + 1
                     continue
                 kind = "IP"
 
@@ -149,7 +281,9 @@ def sanitize_single_pass(
 
         out_parts.append(text[last_end:start])
         out_parts.append(placeholder)
+        spans.append((start, end, placeholder))
         last_end = end
+        pos = end
 
     out_parts.append(text[last_end:])
     return SanitizeResult(
@@ -158,4 +292,5 @@ def sanitize_single_pass(
         vault=vault,
         kinds=kinds,
         quarantined=False,
+        spans=tuple(spans),
     )

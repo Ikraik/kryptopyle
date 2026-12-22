@@ -5,20 +5,25 @@ from __future__ import annotations
 from typing import Any, Dict, Optional
 
 from fastapi import FastAPI, HTTPException
-from pydantic import BaseModel
+from pydantic import BaseModel, Field
 
 from cerberus.sanitizer import sanitize_single_pass
 from cerberus.selector import RuntimeSelection, select_runtime_profile
+from services._http_guards import SecurityAndBodyLimitMiddleware
 
 
 class SanitizeRequest(BaseModel):
     text: str
-    run_tag: Optional[str] = None
+    run_tag: Optional[str] = Field(default=None, pattern=r"^[A-Za-z0-9_-]{1,32}$")
 
 
 def create_sanitizer_app(selection: Optional[RuntimeSelection] = None) -> FastAPI:
     active_sel = selection if selection is not None else select_runtime_profile()
-    service = FastAPI(title="Kryptopyle Sanitizer Service", version="0.3.0")
+    service = FastAPI(title="Kryptopyle Sanitizer Service", version="0.3.1")
+    service.add_middleware(
+        SecurityAndBodyLimitMiddleware,
+        max_body_bytes=(active_sel.max_payload_bytes * 2) + 4096,
+    )
     service.state.selection = active_sel
 
     @service.get("/healthz")
@@ -37,14 +42,24 @@ def create_sanitizer_app(selection: Optional[RuntimeSelection] = None) -> FastAP
 
     @service.post("/sanitize")
     def sanitize(req: SanitizeRequest) -> Dict[str, Any]:
+        if not active_sel.is_service_enabled("sanitizer"):
+            raise HTTPException(
+                status_code=503,
+                detail=f"Service 'sanitizer' is disabled under '{active_sel.profile.value}' policy",
+            )
         if len(req.text.encode("utf-8")) > active_sel.max_payload_bytes:
             raise HTTPException(
                 status_code=413,
                 detail=f"Payload exceeds {active_sel.profile.value} limit ({active_sel.max_payload_bytes} bytes)",
             )
-        res = sanitize_single_pass(req.text, run_tag=req.run_tag)
+        try:
+            res = sanitize_single_pass(req.text, run_tag=req.run_tag)
+        except ValueError as exc:
+            raise HTTPException(status_code=400, detail=str(exc)) from exc
         if res.quarantined:
-            raise HTTPException(status_code=403, detail=res.quarantine_reason)
+            raise HTTPException(
+                status_code=403, detail="Input quarantined by security policy"
+            )
         return {
             "run_tag": res.run_tag,
             "sanitized_text": res.sanitized_text,

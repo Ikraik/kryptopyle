@@ -5,15 +5,16 @@ from __future__ import annotations
 from typing import Any, Dict, Optional
 
 from fastapi import FastAPI, HTTPException
-from pydantic import BaseModel
+from pydantic import BaseModel, Field
 
 from cerberus.egress_filter import OutputEgressFilter
 from cerberus.selector import RuntimeSelection, select_runtime_profile
+from services._http_guards import SecurityAndBodyLimitMiddleware
 
 
 class ValidateOutputRequest(BaseModel):
     output_text: str
-    target_sink: str = "generic"
+    target_sink: str = Field(default="generic", min_length=1, max_length=32)
 
 
 def create_egress_filter_app(
@@ -23,7 +24,11 @@ def create_egress_filter_app(
     active_sel = selection if selection is not None else select_runtime_profile()
     egress_filter = OutputEgressFilter(block_private_ssrf_ips=block_private_ssrf_ips)
 
-    service = FastAPI(title="Kryptopyle Output Egress Filter Service", version="0.3.0")
+    service = FastAPI(title="Kryptopyle Output Egress Filter Service", version="0.3.1")
+    service.add_middleware(
+        SecurityAndBodyLimitMiddleware,
+        max_body_bytes=(active_sel.max_payload_bytes * 2) + 4096,
+    )
     service.state.selection = active_sel
     service.state.egress_filter = egress_filter
 

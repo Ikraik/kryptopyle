@@ -9,28 +9,36 @@ from pydantic import BaseModel, Field
 
 from cerberus.rag_guard import RagChunkGuard, RetrievalChunk
 from cerberus.selector import RuntimeSelection, select_runtime_profile
+from services._http_guards import SecurityAndBodyLimitMiddleware
 
 
 class ChunkItemModel(BaseModel):
-    chunk_id: str
-    tenant_id: str
-    allowed_roles: List[str] = Field(default_factory=list)
+    chunk_id: str = Field(min_length=1, max_length=128)
+    tenant_id: str = Field(max_length=128)
+    allowed_roles: List[str] = Field(default_factory=list, max_length=64)
     text: str
-    source_uri: str = ""
+    source_uri: str = Field(default="", max_length=512)
 
 
 class FilterChunksRequest(BaseModel):
-    requesting_tenant_id: str
-    requesting_roles: List[str] = Field(default_factory=list)
-    chunks: List[ChunkItemModel]
-    run_tag: Optional[str] = None
+    requesting_tenant_id: str = Field(max_length=128)
+    requesting_roles: List[str] = Field(default_factory=list, max_length=64)
+    chunks: List[ChunkItemModel] = Field(max_length=128)
+    run_tag: Optional[str] = Field(default=None, pattern=r"^[A-Za-z0-9_-]{1,32}$")
 
 
-def create_rag_guard_app(selection: Optional[RuntimeSelection] = None) -> FastAPI:
+def create_rag_guard_app(
+    selection: Optional[RuntimeSelection] = None,
+    allow_unrestricted_chunks: bool = False,
+) -> FastAPI:
     active_sel = selection if selection is not None else select_runtime_profile()
-    guard = RagChunkGuard()
+    guard = RagChunkGuard(allow_unrestricted_chunks=allow_unrestricted_chunks)
 
-    service = FastAPI(title="Kryptopyle RAG Chunk Guard Service", version="0.3.0")
+    service = FastAPI(title="Kryptopyle RAG Chunk Guard Service", version="0.3.1")
+    service.add_middleware(
+        SecurityAndBodyLimitMiddleware,
+        max_body_bytes=(active_sel.max_payload_bytes * 2) + 16384,
+    )
     service.state.selection = active_sel
     service.state.guard = guard
 
@@ -49,7 +57,10 @@ def create_rag_guard_app(selection: Optional[RuntimeSelection] = None) -> FastAP
 
     @service.post("/filter-chunks")
     def filter_chunks(req: FilterChunksRequest) -> Dict[str, Any]:
-        total_bytes = sum(len(c.text.encode("utf-8")) for c in req.chunks)
+        total_bytes = sum(
+            len(c.text.encode("utf-8")) + len(c.source_uri.encode("utf-8"))
+            for c in req.chunks
+        )
         if total_bytes > active_sel.max_payload_bytes:
             raise HTTPException(
                 status_code=413,
@@ -68,12 +79,15 @@ def create_rag_guard_app(selection: Optional[RuntimeSelection] = None) -> FastAP
             )
             for c in req.chunks
         ]
-        approved, rejected = guard.filter_chunks(
-            requesting_tenant_id=req.requesting_tenant_id,
-            requesting_roles=req.requesting_roles,
-            chunks=domain_chunks,
-            run_tag=req.run_tag,
-        )
+        try:
+            approved, rejected = guard.filter_chunks(
+                requesting_tenant_id=req.requesting_tenant_id,
+                requesting_roles=req.requesting_roles,
+                chunks=domain_chunks,
+                run_tag=req.run_tag,
+            )
+        except ValueError as exc:
+            raise HTTPException(status_code=400, detail=str(exc)) from exc
         return {
             "approved_chunks": approved,
             "rejected_reasons": rejected,

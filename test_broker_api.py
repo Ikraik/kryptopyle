@@ -2,7 +2,10 @@ import base64
 import hashlib
 import json
 import os
+import pathlib
+import struct
 
+import httpx
 from cryptography.hazmat.primitives import serialization
 from cryptography.hazmat.primitives.asymmetric.x25519 import X25519PrivateKey
 
@@ -22,15 +25,16 @@ os.environ["TRUSTED_FP_NET_TRIAGE"] = hashlib.sha256(_net_pub).hexdigest()
 
 from fastapi.testclient import TestClient  # noqa: E402
 import broker_api  # noqa: E402
+from cerberus.rate_budget import SlidingWindowRateBudget  # noqa: E402
 from cerberus.selector import select_runtime_profile  # noqa: E402
 from cerberus_core import agent_unwrap_session  # noqa: E402
-from cerberus.rate_budget import SlidingWindowRateBudget  # noqa: E402
 from services.artifact_scanner.app import create_artifact_scanner_app  # noqa: E402
-from services.broker.app import create_broker_app  # noqa: E402
+from services.broker.app import InMemoryTTLVault, create_broker_app  # noqa: E402
 from services.egress_filter.app import create_egress_filter_app  # noqa: E402
 from services.rag_guard.app import create_rag_guard_app  # noqa: E402
 from services.rate_budget.app import create_rate_budget_app  # noqa: E402
 from services.sanitizer.app import app as sanitizer_app  # noqa: E402
+from services.workers.net_triage.worker import fetch_and_unwrap  # noqa: E402
 
 client = TestClient(broker_api.app)
 sanitizer_client = TestClient(sanitizer_app)
@@ -56,6 +60,7 @@ def run_api_tests() -> None:
     # 0. Health & profile checks on repackaged broker and standalone sanitizer microservices
     hz = client.get("/healthz")
     assert hz.status_code == 200
+    assert hz.headers.get("x-content-type-options") == "nosniff"
     assert "capability_tag" in hz.json() and len(hz.json()["capability_tag"]) == 12
     assert client.get("/profile").status_code == 200
     assert sanitizer_client.get("/healthz").status_code == 200
@@ -66,12 +71,11 @@ def run_api_tests() -> None:
     assert san_res.status_code == 200
     assert "vault" not in san_res.json()
     assert "123-45-6789" not in san_res.json()["sanitized_text"]
-    assert (
-        sanitizer_client.post(
-            "/sanitize", json={"text": "Trap CERBERUS_CANARY_TRAP"}
-        ).status_code
-        == 403
+    san_trap = sanitizer_client.post(
+        "/sanitize", json={"text": "Trap CERBERUS_CANARY_TRAP"}
     )
+    assert san_trap.status_code == 403
+    assert "CERBERUS_CANARY_TRAP" not in san_trap.json()["detail"]
 
     # 1. Ingest masks PII and returns vault ingest_id
     res = client.post(
@@ -81,6 +85,7 @@ def run_api_tests() -> None:
     assert res.status_code == 200, f"{res.status_code}: {res.text}"
     data = res.json()
     assert "ingest_id" in data and "run_tag" in data
+    assert "active_agents" not in data
     assert "10.42.8.15" not in data["sanitized_text"]
     assert "123-45-6789" not in data["sanitized_text"]
 
@@ -109,25 +114,57 @@ def run_api_tests() -> None:
     chacha_view = agent_unwrap_session(chacha_res.json(), _net_priv_b64)
     assert "10.42.8.15" in json.dumps(chacha_view)
 
-    # 3. Rogue key returns 403
-    bad_key = client.post(
-        "/wrap/net_triage",
-        json={"ingest_id": data["ingest_id"], "agent_pub_b64": rogue_pub_b64},
+    # 3. Rogue, malformed, short, and all-zero X25519 keys fail closed (403/400, never 500)
+    assert (
+        client.post(
+            "/wrap/net_triage",
+            json={"ingest_id": data["ingest_id"], "agent_pub_b64": rogue_pub_b64},
+        ).status_code
+        == 403
     )
-    assert bad_key.status_code == 403
+    for bad_key in ("!!!bad-b64!!!", base64.b64encode(b"short").decode(), base64.b64encode(bytes(32)).decode()):
+        bad_r = client.post(
+            "/wrap/net_triage",
+            json={"ingest_id": data["ingest_id"], "agent_pub_b64": bad_key},
+        )
+        assert bad_r.status_code in {400, 403}, bad_r.text
 
-    # 4. Canary-quarantined input returns 403 at /ingest
+    # 3b. Default-closed broker when TRUSTED_FP_* unset + allowed_kinds_override enforcement
+    saved_fp = os.environ.pop("TRUSTED_FP_NET_TRIAGE")
+    try:
+        closed_client = TestClient(create_broker_app())
+        closed_ing = closed_client.post("/ingest", json={"text": "Peer 10.0.0.5:443"}).json()
+        assert (
+            closed_client.post(
+                "/wrap/net_triage",
+                json={"ingest_id": closed_ing["ingest_id"], "agent_pub_b64": rogue_pub_b64},
+            ).status_code
+            == 403
+        )
+    finally:
+        os.environ["TRUSTED_FP_NET_TRIAGE"] = saved_fp
+
+    tv = InMemoryTTLVault()
+    tv_ing = tv.ingest("Peer 10.1.2.3:8080 alice@corp.local SSN 123-45-6789")
+    narrowed = tv.resolve_view(tv_ing["ingest_id"], "hr_compliance", allowed_kinds_override=("EMAIL",))
+    assert "alice@corp.local" in narrowed["text"] and "123-45-6789" not in narrowed["text"]
+
+    # 4. Canary-quarantined input returns opaque 403 at /ingest
     canary_res = client.post(
         "/ingest",
         json={"text": "Exfil CERBERUS_CANARY_TRAP from 10.0.0.1"},
     )
     assert canary_res.status_code == 403
+    assert "CERBERUS_CANARY_TRAP" not in canary_res.json()["detail"]
 
     # 5. Missing ingest_id returns 404
-    assert client.post(
-        "/wrap/net_triage",
-        json={"ingest_id": "nonexistent-id", "agent_pub_b64": net_pub_b64},
-    ).status_code == 404
+    assert (
+        client.post(
+            "/wrap/net_triage",
+            json={"ingest_id": "nonexistent-id", "agent_pub_b64": net_pub_b64},
+        ).status_code
+        == 404
+    )
 
     # 6. Mobile edge protective service gate (503 by default, 200 when overridden at user's risk)
     mob_locked = TestClient(
@@ -158,11 +195,8 @@ def run_api_tests() -> None:
     )
 
     # 8. Expanded Ring 1 microservices: artifact_scanner, egress_filter, rag_guard, rate_budget
-    import pathlib
-    import struct
-
     assert artifact_client.get("/healthz").status_code == 200
-    gguf_b64 = base64.b64encode(b"GGUF" + struct.pack("<I", 3) + b"\x00" * 16).decode("ascii")
+    gguf_b64 = base64.b64encode(b"GGUF" + struct.pack("<I", 3) + b"\x00" * 20).decode("ascii")
     scan_ok = artifact_client.post(
         "/scan-artifact", json={"name": "gemma2.gguf", "content_b64": gguf_b64}
     )
@@ -212,11 +246,17 @@ def run_api_tests() -> None:
                     "allowed_roles": ["analyst"],
                     "text": "Leaked cross-tenant record",
                 },
+                {
+                    "chunk_id": "k3",
+                    "tenant_id": "acme",
+                    "allowed_roles": [],
+                    "text": "Missing role policy",
+                },
             ],
         },
     )
     assert rag_res.status_code == 200
-    assert rag_res.json()["approved_count"] == 1 and rag_res.json()["rejected_count"] == 1
+    assert rag_res.json()["approved_count"] == 1 and rag_res.json()["rejected_count"] == 2
     assert "123-45-6789" not in rag_res.json()["approved_chunks"][0]["sanitized_text"]
 
     assert budget_client.get("/healthz").status_code == 200
@@ -234,17 +274,47 @@ def run_api_tests() -> None:
         ).status_code
         == 200
     )
+    r429 = budget_client.post(
+        "/check-budget",
+        json={"principal_id": "svc_a", "prompt_text": "triage 3", "requested_max_tokens": 64},
+    )
+    assert r429.status_code == 429 and r429.headers.get("retry-after") is not None
     assert (
         budget_client.post(
             "/check-budget",
-            json={"principal_id": "svc_a", "prompt_text": "triage 3", "requested_max_tokens": 64},
+            json={"principal_id": "svc_a", "prompt_text": "bad", "requested_max_tokens": -1},
         ).status_code
-        == 429
+        == 422
     )
 
-    # 9. Verify docker-compose.yml container secret separation (no shared global env_file)
+    # 9. Verify net_triage worker client end-to-end against broker ASGI app
+    def _broker_sync_handler(request: httpx.Request) -> httpx.Response:
+        resp = client.request(
+            request.method,
+            request.url.raw_path.decode("ascii"),
+            headers=dict(request.headers),
+            content=request.content,
+        )
+        return httpx.Response(
+            status_code=resp.status_code,
+            headers=dict(resp.headers),
+            content=resp.content,
+        )
+
+    worker_out = fetch_and_unwrap(
+        "Alert from 10.24.8.15:8443 SSN 123-45-6789",
+        priv_b64=_net_priv_b64,
+        broker_url="http://testserver",
+        transport=httpx.MockTransport(_broker_sync_handler),
+    )
+    assert "10.24.8.15:8443" in worker_out["text"]
+    assert "123-45-6789" not in worker_out["text"]
+
+    # 10. Verify docker-compose.yml hardening (secret split, loopback bind, pinning, non-env_file)
     compose_txt = pathlib.Path("docker-compose.yml").read_text(encoding="utf-8")
     assert "env_file:" not in compose_txt
+    assert '"127.0.0.1:8000:8000"' in compose_txt
+    assert "CERBERUS_REQUIRE_PINNED_FP" in compose_txt
     broker_sec = compose_txt.split("broker:")[1].split("net_triage:")[0]
     worker_sec = compose_txt.split("net_triage:")[1].split("artifact_scanner:")[0]
     assert "NET_TRIAGE_PRIV_B64" not in broker_sec

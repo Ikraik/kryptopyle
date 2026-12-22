@@ -3,6 +3,7 @@
 from __future__ import annotations
 
 import base64
+import binascii
 from typing import Any, Dict, List, Optional
 
 from fastapi import FastAPI, HTTPException
@@ -10,19 +11,22 @@ from pydantic import BaseModel, Field
 
 from cerberus.artifact_scanner import ArtifactFormatScanner, ModelArtifactReport
 from cerberus.selector import RuntimeSelection, select_runtime_profile
+from services._http_guards import SecurityAndBodyLimitMiddleware
+
+_MAX_BOM_ARTIFACTS = 32
 
 
 class ArtifactScanItem(BaseModel):
-    name: str
+    name: str = Field(min_length=1, max_length=256)
     content_b64: str
-    expected_sha256: Optional[str] = None
+    expected_sha256: Optional[str] = Field(default=None, max_length=128)
 
 
 class GenerateBomRequest(BaseModel):
-    system_name: str
-    artifacts: List[ArtifactScanItem]
+    system_name: str = Field(min_length=1, max_length=128)
+    artifacts: List[ArtifactScanItem] = Field(max_length=_MAX_BOM_ARTIFACTS)
     plugins: Dict[str, List[str]] = Field(default_factory=dict)
-    license_id: str = "PolyForm-Noncommercial-1.0.0"
+    license_id: str = Field(default="PolyForm-Noncommercial-1.0.0", max_length=128)
 
 
 def create_artifact_scanner_app(
@@ -31,15 +35,28 @@ def create_artifact_scanner_app(
 ) -> FastAPI:
     active_sel = selection if selection is not None else select_runtime_profile()
     scanner = ArtifactFormatScanner(allow_pickle_formats=allow_pickle_formats)
+    max_b64_len = ((active_sel.max_payload_bytes + 2) // 3) * 4
 
-    service = FastAPI(title="Kryptopyle Artifact Scanner Service", version="0.3.0")
+    service = FastAPI(title="Kryptopyle Artifact Scanner Service", version="0.3.1")
+    service.add_middleware(
+        SecurityAndBodyLimitMiddleware,
+        max_body_bytes=(max_b64_len * 4) + 16384,
+    )
     service.state.selection = active_sel
     service.state.scanner = scanner
 
     def _decode_bounded(b64_data: str) -> bytes:
+        if len(b64_data) > max_b64_len:
+            raise HTTPException(
+                status_code=413,
+                detail=(
+                    f"Artifact slice exceeds {active_sel.profile.value} limit "
+                    f"({active_sel.max_payload_bytes} bytes)"
+                ),
+            )
         try:
-            raw = base64.b64decode(b64_data, validate=True)
-        except Exception as exc:
+            raw = base64.b64decode(b64_data.encode("ascii"), validate=True)
+        except (UnicodeEncodeError, binascii.Error, ValueError) as exc:
             raise HTTPException(
                 status_code=400, detail="Invalid base64 artifact payload"
             ) from exc
@@ -79,8 +96,16 @@ def create_artifact_scanner_app(
     @service.post("/generate-bom")
     def generate_bom(req: GenerateBomRequest) -> Dict[str, Any]:
         reports: List[ModelArtifactReport] = []
+        total_decoded = 0
+        agg_limit = active_sel.max_payload_bytes * 4
         for item in req.artifacts:
             raw = _decode_bounded(item.content_b64)
+            total_decoded += len(raw)
+            if total_decoded > agg_limit:
+                raise HTTPException(
+                    status_code=413,
+                    detail=f"Aggregate BOM artifact bytes exceed limit ({agg_limit} bytes)",
+                )
             reports.append(
                 scanner.scan_bytes(
                     name=item.name,
