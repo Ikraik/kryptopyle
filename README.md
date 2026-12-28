@@ -54,8 +54,8 @@ Each guardrail runs as a small, focused Python microservice that you can use tog
 
 You don't need expensive cloud GPUs to run defensive AI security. Kryptopyle adapts automatically across three everyday environments:
 
-- **Python & ARM Edge Devices (`mobile_edge`):** A lightweight **Python/ARM edge profile** (`ChaCha20-Poly1305` AEAD + reduced service subset) for phones, tablets, or single-board computers running Python/edge workloads—without draining battery or overloading compact processors. *(This is a Python runtime profile, not a compiled native Android/iOS app SDK.)*
-- **Homelab PCs & Home Servers (`homelab_base`):** Acts as your main base of operations on an ordinary laptop, desktop, or mini-PC—capable of pairing smoothly with lighter edge devices.
+- **Python & ARM Edge Devices (`mobile_edge`):** A lightweight **Python/ARM edge profile** (`ChaCha20-Poly1305` AEAD + reduced service subset) for phones, tablets, or single-board computers running Python/edge workloads, without draining battery or overloading compact processors. *(This is a Python runtime profile, not a compiled native Android/iOS app SDK.)*
+- **Homelab PCs & Home Servers (`homelab_base`):** Acts as your main base of operations on an ordinary laptop, desktop, or mini-PC, capable of pairing smoothly with lighter edge devices.
 - **Enterprise (`enterprise`):** Enforces strict corporate encryption rules and isolated per-service container secrets across team deployments.
 
 ---
@@ -68,7 +68,7 @@ You don't need expensive cloud GPUs to run defensive AI security. Kryptopyle ada
 
 <img width="1579" height="917" alt="Promptfoo local LLM evaluation passing 6 of 6 injection-resistance checks" src="https://github.com/user-attachments/assets/f1e99f33-5dd0-4cd4-ae88-44bd611e6e07" />
 
-*Illustrative **6/6** quick-read snapshot above. The repository includes an expanded **18-case** [`promptfooconfig.yaml`](promptfooconfig.yaml) suite you can run locally, experiment with, and report edge cases against—reflecting Kryptopyle's thesis that deterministic pre/post-gates and tight structured prompts let compact 2B models run safely and cheaply without slow LLM-as-a-Judge passes.*
+*Illustrative **6/6** quick-read snapshot above. The repository includes an expanded **18-case** [`promptfooconfig.yaml`](promptfooconfig.yaml) suite you can run locally, experiment with, and report edge cases against. It reflects Kryptopyle's thesis that deterministic pre/post-gates and tight structured prompts let compact 2B models run safely and cheaply without slow LLM-as-a-Judge passes.*
 
 ---
 
@@ -193,9 +193,15 @@ KryptopyleAudit_CL
   5. **Fail-closed plug-in defaults:** `CERBERUS_REQUIRE_PINNED_FP=1` and the pre-flight validator ship enabled by default to discourage misconfiguration across plug-in/plug-out deployments.
 - **OWASP Top 10 for LLM Applications (2025) Coverage Note:**
   - Public Ring 1 microservices cover **7 of 10** categories: `LLM01` (Prompt Injection), `LLM02` (Sensitive Information Disclosure), `LLM03` (Supply Chain), `LLM05` (Improper Output Handling), `LLM06` (Excessive Agency), `LLM08` (Vector &amp; Embedding Weaknesses), and `LLM10` (Unbounded Consumption).
-  - *Out of Ring 1 scope (remaining **3 of 10**):* `LLM04` (Data &amp; Model Poisoning), `LLM07` (runtime System Prompt Leakage telemetry—though prompt-leak resistance is regression-tested in [`promptfooconfig.yaml`](promptfooconfig.yaml)), and `LLM09` (Misinformation / grounding) fall outside the stateless public microservice boundary and are handled separately in private/downstream layers.
+  - *Out of Ring 1 scope (remaining **3 of 10**):* `LLM04` (Data &amp; Model Poisoning), `LLM07` (runtime System Prompt Leakage telemetry, though prompt-leak resistance is regression-tested in [`promptfooconfig.yaml`](promptfooconfig.yaml)), and `LLM09` (Misinformation / grounding) fall outside the stateless public microservice boundary and are handled separately in private/downstream layers.
 
 </details>
+
+---
+
+## Private Core & Extended Platform
+
+Looking for full OWASP LLM Top 10 (2025) coverage, tiered ASVS scaling, active governance, or commercial licensing? See [ROADMAP.md](ROADMAP.md) for a high-level overview of the extended platform and walkthrough inquiries.
 
 ---
 

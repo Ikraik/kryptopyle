@@ -138,7 +138,7 @@ def generate_dev_env_snippet() -> str:
     master_b64 = base64.b64encode(os.urandom(32)).decode("ascii")
     return "\n".join(
         [
-            "# WARNING: Local development keys only — DO NOT commit .env to Git.",
+            "# WARNING: Local development keys only. DO NOT commit .env to Git.",
             "# Scope each secret strictly to its owning service container.",
             "CERBERUS_PROFILE=homelab_base",
             "CERBERUS_ALLOW_HEAVY_EDGE=0",
