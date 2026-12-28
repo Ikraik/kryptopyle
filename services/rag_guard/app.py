@@ -2,11 +2,14 @@
 
 from __future__ import annotations
 
+import time
 from typing import Any, Dict, List, Optional
 
 from fastapi import FastAPI, HTTPException
 from pydantic import BaseModel, Field
 
+from cerberus import __version__
+from cerberus.audit_log import AuditLogStore, get_audit_store_from_env
 from cerberus.rag_guard import RagChunkGuard, RetrievalChunk
 from cerberus.selector import RuntimeSelection, select_runtime_profile
 from services._http_guards import SecurityAndBodyLimitMiddleware
@@ -30,17 +33,30 @@ class FilterChunksRequest(BaseModel):
 def create_rag_guard_app(
     selection: Optional[RuntimeSelection] = None,
     allow_unrestricted_chunks: bool = False,
+    audit_store: Optional[AuditLogStore] = None,
 ) -> FastAPI:
     active_sel = selection if selection is not None else select_runtime_profile()
+    active_audit: Optional[AuditLogStore] = (
+        audit_store if audit_store is not None else get_audit_store_from_env()
+    )
     guard = RagChunkGuard(allow_unrestricted_chunks=allow_unrestricted_chunks)
 
-    service = FastAPI(title="Kryptopyle RAG Chunk Guard Service", version="0.3.1")
+    service = FastAPI(title="Kryptopyle RAG Chunk Guard Service", version=__version__)
     service.add_middleware(
         SecurityAndBodyLimitMiddleware,
         max_body_bytes=(active_sel.max_payload_bytes * 2) + 16384,
     )
     service.state.selection = active_sel
     service.state.guard = guard
+    service.state.audit_store = active_audit
+
+    def _emit_audit(**kwargs: Any) -> None:
+        if active_audit is None:
+            return
+        try:
+            active_audit.record(**kwargs)
+        except Exception:
+            pass
 
     @service.get("/healthz")
     def healthz() -> Dict[str, Any]:
@@ -57,6 +73,7 @@ def create_rag_guard_app(
 
     @service.post("/filter-chunks")
     def filter_chunks(req: FilterChunksRequest) -> Dict[str, Any]:
+        t0 = time.perf_counter()
         total_bytes = sum(
             len(c.text.encode("utf-8")) + len(c.source_uri.encode("utf-8"))
             for c in req.chunks
@@ -88,6 +105,26 @@ def create_rag_guard_app(
             )
         except ValueError as exc:
             raise HTTPException(status_code=400, detail=str(exc)) from exc
+        if rejected:
+            _emit_audit(
+                service="rag_guard",
+                action="BLOCK",
+                severity="MEDIUM",
+                owasp_llm_id="LLM08:2025",
+                mitre_atlas_tactic="AML.TA0009",
+                principal_id=req.requesting_tenant_id,
+                reason_code="RAG_CHUNKS_FILTERED",
+                latency_ms=round((time.perf_counter() - t0) * 1000.0, 3),
+            )
+        else:
+            _emit_audit(
+                service="rag_guard",
+                action="ALLOW",
+                severity="INFO",
+                principal_id=req.requesting_tenant_id,
+                reason_code="RAG_CHUNKS_APPROVED",
+                latency_ms=round((time.perf_counter() - t0) * 1000.0, 3),
+            )
         return {
             "approved_chunks": approved,
             "rejected_reasons": rejected,

@@ -1,0 +1,31 @@
+[build-system]
+requires = ["setuptools>=68.0"]
+build-backend = "setuptools.build_meta"
+
+[project]
+name = "kryptopyle"
+version = "0.3.1"
+description = "Plug-in defensive privacy and security guardrails for local AI agents."
+readme = "README.md"
+requires-python = ">=3.11"
+license = {text = "PolyForm-Noncommercial-1.0.0"}
+dependencies = [
+    "cryptography>=43.0.0",
+    "fastapi>=0.115.0",
+    "uvicorn>=0.32.0",
+    "pydantic>=2.9.0",
+    "httpx>=0.27.0",
+]
+
+[project.scripts]
+kryptopyle-preflight = "cerberus.preflight:main"
+cerberus-preflight = "cerberus.preflight:main"
+kryptopyle-logs = "cerberus.audit_log:main"
+cerberus-logs = "cerberus.audit_log:main"
+
+[tool.setuptools]
+py-modules = ["cerberus_core", "broker_api"]
+
+[tool.setuptools.packages.find]
+include = ["cerberus*", "services*"]
+exclude = ["internal*", "agents*"]

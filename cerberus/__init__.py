@@ -1,5 +1,10 @@
 """Kryptopyle (Project Cerberus) core package: sanitizer, selector, routing, crypto, and Ring 1 guards."""
 
+import importlib
+from typing import TYPE_CHECKING, Dict, Tuple
+
+__version__ = "0.3.1"
+
 from cerberus.artifact_scanner import ArtifactFormatScanner, ModelArtifactReport
 from cerberus.crypto import (
     SessionExpiredError,
@@ -37,15 +42,20 @@ from cerberus.selector import (
 
 __all__ = [
     "ArtifactFormatScanner",
+    "AuditEvent",
+    "AuditLogStore",
     "BudgetDecision",
     "CANARY_TRAPS",
     "CIPHER_AES_256_GCM",
     "CIPHER_CHACHA20_POLY1305",
     "DEFAULT_AGENT_SCOPES",
     "DeploymentProfile",
+    "KryptopyleGuardClient",
     "ModelArtifactReport",
     "OutputEgressFilter",
     "OutputFilterResult",
+    "PreflightCheck",
+    "PreflightReport",
     "QuarantineError",
     "RagChunkGuard",
     "RetrievalChunk",
@@ -58,6 +68,7 @@ __all__ = [
     "TrustProvider",
     "UntrustedAgentError",
     "VaultBackend",
+    "__version__",
     "_derive_session_key",
     "_make_aead",
     "agent_unwrap_session",
@@ -67,7 +78,30 @@ __all__ = [
     "generate_x25519_keypair_b64",
     "ingest_and_route",
     "public_key_fingerprint",
+    "run_preflight_checks",
     "sanitize_single_pass",
     "select_runtime_profile",
     "wrap_with_session",
 ]
+
+_LAZY_EXPORTS: Dict[str, Tuple[str, str]] = {
+    "AuditEvent": ("cerberus.audit_log", "AuditEvent"),
+    "AuditLogStore": ("cerberus.audit_log", "AuditLogStore"),
+    "KryptopyleGuardClient": ("cerberus.client", "KryptopyleGuardClient"),
+    "PreflightCheck": ("cerberus.preflight", "PreflightCheck"),
+    "PreflightReport": ("cerberus.preflight", "PreflightReport"),
+    "run_preflight_checks": ("cerberus.preflight", "run_preflight_checks"),
+}
+
+if TYPE_CHECKING:
+    from cerberus.audit_log import AuditEvent, AuditLogStore
+    from cerberus.client import KryptopyleGuardClient
+    from cerberus.preflight import PreflightCheck, PreflightReport, run_preflight_checks
+
+
+def __getattr__(name: str) -> object:
+    if name in _LAZY_EXPORTS:
+        module_name, attr_name = _LAZY_EXPORTS[name]
+        module = importlib.import_module(module_name)
+        return getattr(module, attr_name)
+    raise AttributeError(f"module {__name__!r} has no attribute {name!r}")

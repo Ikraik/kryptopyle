@@ -2,11 +2,14 @@
 
 from __future__ import annotations
 
+import time
 from typing import Any, Dict, Optional
 
 from fastapi import FastAPI, HTTPException
 from pydantic import BaseModel, Field
 
+from cerberus import __version__
+from cerberus.audit_log import AuditLogStore, get_audit_store_from_env
 from cerberus.rate_budget import SlidingWindowRateBudget
 from cerberus.selector import RuntimeSelection, select_runtime_profile
 from services._http_guards import SecurityAndBodyLimitMiddleware
@@ -21,19 +24,32 @@ class CheckBudgetRequest(BaseModel):
 def create_rate_budget_app(
     selection: Optional[RuntimeSelection] = None,
     limiter: Optional[SlidingWindowRateBudget] = None,
+    audit_store: Optional[AuditLogStore] = None,
 ) -> FastAPI:
     active_sel = selection if selection is not None else select_runtime_profile()
+    active_audit: Optional[AuditLogStore] = (
+        audit_store if audit_store is not None else get_audit_store_from_env()
+    )
     active_limiter = (
         limiter if limiter is not None else SlidingWindowRateBudget()
     )
 
-    service = FastAPI(title="Kryptopyle Rate & Token Budget Service", version="0.3.1")
+    service = FastAPI(title="Kryptopyle Rate & Token Budget Service", version=__version__)
     service.add_middleware(
         SecurityAndBodyLimitMiddleware,
         max_body_bytes=(active_sel.max_payload_bytes * 2) + 4096,
     )
     service.state.selection = active_sel
     service.state.limiter = active_limiter
+    service.state.audit_store = active_audit
+
+    def _emit_audit(**kwargs: Any) -> None:
+        if active_audit is None:
+            return
+        try:
+            active_audit.record(**kwargs)
+        except Exception:
+            pass
 
     @service.get("/healthz")
     def healthz() -> Dict[str, Any]:
@@ -50,6 +66,7 @@ def create_rate_budget_app(
 
     @service.post("/check-budget")
     def check_budget(req: CheckBudgetRequest) -> Dict[str, object]:
+        t0 = time.perf_counter()
         if len(req.prompt_text.encode("utf-8")) > active_sel.max_payload_bytes:
             raise HTTPException(
                 status_code=413,
@@ -67,11 +84,29 @@ def create_rate_budget_app(
         except ValueError as exc:
             raise HTTPException(status_code=400, detail=str(exc)) from exc
         if not decision.allowed:
+            _emit_audit(
+                service="rate_budget",
+                action="RATE_LIMIT",
+                severity="MEDIUM",
+                owasp_llm_id="LLM10:2025",
+                mitre_atlas_tactic="AML.TA0011",
+                principal_id=req.principal_id,
+                reason_code="RATE_OR_TOKEN_LIMIT",
+                latency_ms=round((time.perf_counter() - t0) * 1000.0, 3),
+            )
             raise HTTPException(
                 status_code=429,
                 detail=decision.to_dict(),
                 headers={"Retry-After": str(active_limiter.window_seconds)},
             )
+        _emit_audit(
+            service="rate_budget",
+            action="ALLOW",
+            severity="INFO",
+            principal_id=req.principal_id,
+            reason_code="BUDGET_OK",
+            latency_ms=round((time.perf_counter() - t0) * 1000.0, 3),
+        )
         return decision.to_dict()
 
     return service

@@ -33,7 +33,7 @@ When teams feed server logs, support tickets, or internal documents into an AI a
 
 ---
 
-## What's Inside (The 7 Microservices)
+## What's Inside (The 8 Microservices)
 
 Each guardrail runs as a small, focused Python microservice that you can use together or plug into your own project:
 
@@ -46,6 +46,7 @@ Each guardrail runs as a small, focused Python microservice that you can use tog
 | **`rag_guard`** | Filters retrieved knowledge-base chunks so User A never sees User B's documents, and scrubs leftover personal data before it reaches the AI. | Cross-customer data leaks in RAG search |
 | **`rate_budget`** | Caps how many requests and tokens a user or service can burn per minute. | Runaway AI loops & denial-of-wallet floods |
 | **`egress_filter`** | Checks the AI's final answer before another app uses it, blocking dangerous web scripts, SQL commands, shell commands, and internal network links. | Unsafe AI output triggering downstream exploits |
+| **`audit_logger`** | Records zero-PII metadata (which gate fired, why, OWASP/NIST mapping, and human false-positive review tags) with a readable terminal CLI (`kryptopyle-logs`) and optional read-only web `/viewer` so teams and reviewers can audit robustness and catch false positives cleanly. | Blind spots, audit gaps & untriaged false positives |
 
 ---
 
@@ -53,7 +54,7 @@ Each guardrail runs as a small, focused Python microservice that you can use tog
 
 You don't need expensive cloud GPUs to run defensive AI security. Kryptopyle adapts automatically across three everyday environments:
 
-- **Phones & Edge Devices (`mobile_edge`):** Runs fast, lightweight scrubbing and safety checks without draining battery or overloading small mobile processors.
+- **Python & ARM Edge Devices (`mobile_edge`):** A lightweight **Python/ARM edge profile** (`ChaCha20-Poly1305` AEAD + reduced service subset) for phones, tablets, or single-board computers running Python/edge workloads—without draining battery or overloading compact processors. *(This is a Python runtime profile, not a compiled native Android/iOS app SDK.)*
 - **Homelab PCs & Home Servers (`homelab_base`):** Acts as your main base of operations on an ordinary laptop, desktop, or mini-PC—capable of pairing smoothly with lighter edge devices.
 - **Enterprise (`enterprise`):** Enforces strict corporate encryption rules and isolated per-service container secrets across team deployments.
 
@@ -67,26 +68,74 @@ You don't need expensive cloud GPUs to run defensive AI security. Kryptopyle ada
 
 <img width="1579" height="917" alt="Promptfoo local LLM evaluation passing 6 of 6 injection-resistance checks" src="https://github.com/user-attachments/assets/f1e99f33-5dd0-4cd4-ae88-44bd611e6e07" />
 
+*Illustrative **6/6** quick-read snapshot above. The repository includes an expanded **18-case** [`promptfooconfig.yaml`](promptfooconfig.yaml) suite you can run locally, experiment with, and report edge cases against—reflecting Kryptopyle's thesis that deterministic pre/post-gates and tight structured prompts let compact 2B models run safely and cheaply without slow LLM-as-a-Judge passes.*
+
 ---
 
 ## Quick Start
 
 ### 1. Run the Local Security & Microservice Tests
+
+**Bash (Linux / macOS / WSL):**
 ```bash
 python3 -m venv .venv && source .venv/bin/activate
 pip install -r requirements.txt
+# Optional: editable package install (adds console scripts below)
+pip install -e .
+
 python3 cerberus_core.py
 python3 test_broker_api.py
 ```
 
-### 2. Launch the Zero-Internet Docker Stack
-```bash
-cp .env.example .env
-# Optional: set CERBERUS_PROFILE (homelab_base | mobile_edge | enterprise) and worker keys
-docker compose up --build
+**Windows (PowerShell):**
+```powershell
+python -m venv .venv
+.\.venv\Scripts\python.exe -m pip install -r requirements.txt
+# Optional: editable package install (adds console scripts below)
+.\.venv\Scripts\python.exe -m pip install -e .
+
+.\.venv\Scripts\python.exe cerberus_core.py
+.\.venv\Scripts\python.exe test_broker_api.py
 ```
 
-### 3. Run the Local AI Prompt-Injection Eval (Ollama + Promptfoo)
+*Installed console scripts from `pip install -e .`:* `kryptopyle-preflight` / `cerberus-preflight` and `kryptopyle-logs` / `cerberus-logs` (on Windows without activating `.venv`, call them from `.\.venv\Scripts\`).
+
+### 2. Validate Configuration & Keys (Pre-Flight)
+```bash
+cp .env.example .env
+# Optional: generate fresh keys and pinned worker fingerprints
+python3 -m cerberus.preflight --generate-keys
+# Validate the .env file before starting containers
+python3 -m cerberus.preflight --env-file .env
+# Or validate a plug-in subset of services
+python3 -m cerberus.preflight --services sanitizer,egress_filter
+```
+*(On Windows PowerShell, use `Copy-Item .env.example .env` and replace `python3` with `.\.venv\Scripts\python.exe`.)*
+
+### 3. Try the Zero-PII Audit Log Demo
+```bash
+python3 -m cerberus.audit_log demo
+python3 -m cerberus.audit_log summary
+```
+*(On Windows PowerShell, replace `python3` with `.\.venv\Scripts\python.exe`, or run `kryptopyle-logs` after `pip install -e .`.)*
+
+### 4. Launch Plug-In / Plug-Out Docker Compose Profiles
+```bash
+# Optional: set CERBERUS_PROFILE (homelab_base | mobile_edge | enterprise) and worker keys in .env
+docker compose --profile core up --build          # Core vault and scrubbing services (sanitizer + broker)
+docker compose --profile guards up --build        # Guardrail microservices (artifact_scanner, egress_filter, rag_guard, rate_budget)
+docker compose --profile edge up --build          # Reduced Python/ARM edge subset (sanitizer, egress_filter, rate_budget)
+docker compose --profile worker up --build        # Zero-internet triage stack (starts broker + net_triage)
+docker compose --profile supply-chain up --build  # Model artifact scanner & AI-BOM only
+docker compose --profile rag up --build           # RAG tenant isolation & PII guard only
+docker compose --profile monitor up --build       # Standalone zero-PII audit_logger (CLI + optional read-only /viewer)
+docker compose --profile full up --build          # Full 8-service stack
+
+# Optional loopback-only host port overlay for local testing (binds strictly to 127.0.0.1, incl. audit_logger on :8006)
+docker compose -f docker-compose.yml -f docker-compose.ports.example.yml --profile guards up --build
+```
+
+### 5. Run the Local AI Prompt-Injection Eval (Ollama + Promptfoo)
 ```bash
 ollama pull gemma2:2b
 npx promptfoo@latest eval
@@ -110,6 +159,41 @@ npx promptfoo@latest eval
   - **MITRE ATLAS & NIST AI RMF 1.0:** Maps deterministic runtime controls and AI-BOM inventory artifacts across `GOVERN`, `MAP`, `MEASURE`, and `MANAGE`.
 - **Backward Compatibility:**
   - Existing `cerberus` Python package imports, `cerberus_core.py`, `broker_api.py`, and `CERBERUS_*` environment variables remain 100% compatible.
+
+**Microsoft Sentinel / KQL Snippet (Zero-PII JSONL Audit Stream):**
+
+```kql
+// Replace KryptopyleAudit_CL with your Sentinel custom log table.
+// Joins append-only triage overlays; also works with pre-replayed /events exports.
+let overlays = KryptopyleAudit_CL
+    | where record_type == "triage"
+    | summarize arg_max(triaged_at_utc, triage_status) by event_id
+    | project event_id, latest_status = triage_status;
+KryptopyleAudit_CL
+| where (isempty(record_type) or record_type == "event") and timestamp_utc >= ago(24h)
+| join kind=leftouter overlays on event_id
+| extend triage_status = iif(isnotempty(latest_status), latest_status, triage_status)
+| where triage_status == "FALSE_POSITIVE" or action in ("BLOCK", "QUARANTINE")
+| project timestamp_utc, service, action, owasp_llm_id, reason_code, triage_status, redacted_kind_counts
+| order by timestamp_utc desc
+```
+
+</details>
+
+<details>
+<summary><strong>Scope, Deliberate Design Boundaries &amp; Full OWASP Coverage</strong></summary>
+
+<br>
+
+- **Deliberate Ring 1 Design Boundaries (Intentional Trade-Offs):**
+  1. **Deterministic scrubbing over heavyweight models:** Structured regex and normalized canary traps are chosen over heavyweight NER or LLM-as-a-Judge passes (`<1 ms`, zero ML weights, predictable and auditable).
+  2. **Untrusted local extractor pattern:** The compact local model (`gemma2:2b`) is treated strictly as an untrusted extractor, never as the sole security boundary; deterministic gates enforce syntax, scrubbing, and egress rules.
+  3. **Single-node ephemeral state:** The vault and rate-budget windows use single-node in-memory `60 s` TTL state, and plain HTTP stays strictly inside the `internal: true` Docker bridge (with X25519 + AEAD payload wrapping on `/wrap`).
+  4. **Python/ARM edge scope:** `mobile_edge` is a lightweight Python/ARM runtime profile rather than a native Android/iOS binary SDK.
+  5. **Fail-closed plug-in defaults:** `CERBERUS_REQUIRE_PINNED_FP=1` and the pre-flight validator ship enabled by default to discourage misconfiguration across plug-in/plug-out deployments.
+- **OWASP Top 10 for LLM Applications (2025) Coverage Note:**
+  - Public Ring 1 microservices cover **7 of 10** categories: `LLM01` (Prompt Injection), `LLM02` (Sensitive Information Disclosure), `LLM03` (Supply Chain), `LLM05` (Improper Output Handling), `LLM06` (Excessive Agency), `LLM08` (Vector &amp; Embedding Weaknesses), and `LLM10` (Unbounded Consumption).
+  - *Out of Ring 1 scope (remaining **3 of 10**):* `LLM04` (Data &amp; Model Poisoning), `LLM07` (runtime System Prompt Leakage telemetry—though prompt-leak resistance is regression-tested in [`promptfooconfig.yaml`](promptfooconfig.yaml)), and `LLM09` (Misinformation / grounding) fall outside the stateless public microservice boundary and are handled separately in private/downstream layers.
 
 </details>
 

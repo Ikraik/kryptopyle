@@ -4,6 +4,10 @@ import json
 import os
 import pathlib
 import struct
+import subprocess
+import sys
+import tempfile
+import tomllib
 
 import httpx
 from cryptography.hazmat.primitives import serialization
@@ -25,15 +29,26 @@ os.environ["TRUSTED_FP_NET_TRIAGE"] = hashlib.sha256(_net_pub).hexdigest()
 
 from fastapi.testclient import TestClient  # noqa: E402
 import broker_api  # noqa: E402
+import cerberus  # noqa: E402
+from cerberus.audit_log import AuditLogStore, populate_demo_events  # noqa: E402
+from cerberus.client import KryptopyleGuardClient  # noqa: E402
+from cerberus.crypto import UntrustedAgentError, generate_x25519_keypair_b64  # noqa: E402
+from cerberus.preflight import format_report, run_preflight_checks  # noqa: E402
+from cerberus.rag_guard import RetrievalChunk  # noqa: E402
 from cerberus.rate_budget import SlidingWindowRateBudget  # noqa: E402
 from cerberus.selector import select_runtime_profile  # noqa: E402
 from cerberus_core import agent_unwrap_session  # noqa: E402
 from services.artifact_scanner.app import create_artifact_scanner_app  # noqa: E402
-from services.broker.app import InMemoryTTLVault, create_broker_app  # noqa: E402
+from services.audit_logger.app import create_audit_logger_app  # noqa: E402
+from services.broker.app import (  # noqa: E402
+    EnvFingerprintTrustProvider,
+    InMemoryTTLVault,
+    create_broker_app,
+)
 from services.egress_filter.app import create_egress_filter_app  # noqa: E402
 from services.rag_guard.app import create_rag_guard_app  # noqa: E402
 from services.rate_budget.app import create_rate_budget_app  # noqa: E402
-from services.sanitizer.app import app as sanitizer_app  # noqa: E402
+from services.sanitizer.app import app as sanitizer_app, create_sanitizer_app  # noqa: E402
 from services.workers.net_triage.worker import fetch_and_unwrap  # noqa: E402
 
 client = TestClient(broker_api.app)
@@ -319,6 +334,446 @@ def run_api_tests() -> None:
     worker_sec = compose_txt.split("net_triage:")[1].split("artifact_scanner:")[0]
     assert "NET_TRIAGE_PRIV_B64" not in broker_sec
     assert "CERBERUS_MASTER_KEY_B64" not in worker_sec
+
+    # 11. Preflight API & CLI regression tests (fail-closed validation & secret redaction)
+    repo_root = pathlib.Path(__file__).resolve().parent
+    proc_example = subprocess.run(
+        [
+            sys.executable,
+            "-m",
+            "cerberus.preflight",
+            "--env-file",
+            ".env.example",
+            "--json",
+        ],
+        capture_output=True,
+        text=True,
+        check=False,
+        cwd=repo_root,
+    )
+    assert proc_example.returncode == 1, proc_example.stderr or proc_example.stdout
+    example_payload = json.loads(proc_example.stdout)
+    assert example_payload["ok"] is False
+
+    proc_stateless = subprocess.run(
+        [
+            sys.executable,
+            "-m",
+            "cerberus.preflight",
+            "--env-file",
+            ".env.example",
+            "--services",
+            "sanitizer,egress_filter",
+            "--json",
+        ],
+        capture_output=True,
+        text=True,
+        check=False,
+        cwd=repo_root,
+    )
+    assert proc_stateless.returncode == 0, proc_stateless.stderr or proc_stateless.stdout
+    stateless_payload = json.loads(proc_stateless.stdout)
+    assert stateless_payload["ok"] is True
+
+    pf_priv_b64, _pf_pub_b64, pf_fp_hex = generate_x25519_keypair_b64()
+    pf_master_b64 = base64.b64encode(os.urandom(32)).decode("ascii")
+    valid_report = run_preflight_checks(
+        env={
+            "CERBERUS_PROFILE": "homelab_base",
+            "CERBERUS_REQUIRE_PINNED_FP": "1",
+            "TRUSTED_FP_NET_TRIAGE": pf_fp_hex,
+            "NET_TRIAGE_PRIV_B64": pf_priv_b64,
+            "CERBERUS_MASTER_KEY_B64": pf_master_b64,
+        }
+    )
+    assert valid_report.ok is True
+    valid_json = json.dumps(valid_report.to_dict())
+    valid_text = format_report(valid_report)
+    assert pf_priv_b64 not in valid_json and pf_master_b64 not in valid_json
+    assert pf_priv_b64 not in valid_text and pf_master_b64 not in valid_text
+
+    _other_priv_b64, _other_pub_b64, other_fp_hex = generate_x25519_keypair_b64()
+    mismatch_report = run_preflight_checks(
+        env={
+            "CERBERUS_PROFILE": "homelab_base",
+            "CERBERUS_REQUIRE_PINNED_FP": "1",
+            "TRUSTED_FP_NET_TRIAGE": other_fp_hex,
+            "NET_TRIAGE_PRIV_B64": pf_priv_b64,
+            "CERBERUS_MASTER_KEY_B64": pf_master_b64,
+        }
+    )
+    assert mismatch_report.ok is False
+    assert any(
+        chk.name == "net_triage_fp_match" and chk.status == "ERROR"
+        for chk in mismatch_report.checks
+    )
+    mismatch_json = json.dumps(mismatch_report.to_dict())
+    mismatch_text = format_report(mismatch_report)
+    assert pf_priv_b64 not in mismatch_json and pf_master_b64 not in mismatch_json
+    assert pf_priv_b64 not in mismatch_text and pf_master_b64 not in mismatch_text
+
+    ent_unpinned = run_preflight_checks(
+        env={
+            "CERBERUS_PROFILE": "enterprise",
+            "CERBERUS_ALLOW_UNPINNED_DEV": "1",
+            "TRUSTED_FP_NET_TRIAGE": pf_fp_hex,
+            "NET_TRIAGE_PRIV_B64": pf_priv_b64,
+        }
+    )
+    assert ent_unpinned.ok is False
+    assert any(
+        chk.name == "pinning_policy" and chk.status == "ERROR"
+        for chk in ent_unpinned.checks
+    )
+
+    mob_heavy = run_preflight_checks(
+        env={
+            "CERBERUS_PROFILE": "mobile_edge",
+            "CERBERUS_ALLOW_HEAVY_EDGE": "1",
+            "CERBERUS_REQUIRE_PINNED_FP": "1",
+            "TRUSTED_FP_NET_TRIAGE": pf_fp_hex,
+            "NET_TRIAGE_PRIV_B64": pf_priv_b64,
+        }
+    )
+    assert mob_heavy.ok is True
+    assert any(chk.status == "WARN" for chk in mob_heavy.checks)
+
+    compose_report = run_preflight_checks(
+        env={"CERBERUS_PROFILE": "homelab_base"},
+        compose_file="docker-compose.yml",
+        services=("sanitizer",),
+    )
+    assert compose_report.ok is True
+    assert any(
+        chk.name.startswith("compose.") and chk.status == "PASS"
+        for chk in compose_report.checks
+    )
+    assert not any(chk.status == "ERROR" for chk in compose_report.checks)
+
+    # 12. Packaging metadata (pyproject.toml), app versions, & docker-compose.yml plug-in profiles
+    pyproject = tomllib.loads((repo_root / "pyproject.toml").read_text(encoding="utf-8"))
+    project_cfg = pyproject["project"]
+    assert project_cfg["name"] == "kryptopyle"
+    assert project_cfg["version"] == "0.3.1"
+    assert project_cfg["version"] == cerberus.__version__
+    assert project_cfg["requires-python"] == ">=3.11"
+    assert project_cfg["license"]["text"] == "PolyForm-Noncommercial-1.0.0"
+    assert project_cfg["scripts"]["kryptopyle-preflight"] == "cerberus.preflight:main"
+    assert project_cfg["scripts"]["cerberus-preflight"] == "cerberus.preflight:main"
+    assert project_cfg["scripts"]["kryptopyle-logs"] == "cerberus.audit_log:main"
+    assert project_cfg["scripts"]["cerberus-logs"] == "cerberus.audit_log:main"
+
+    for svc_app in (
+        broker_api.app,
+        sanitizer_app,
+        create_artifact_scanner_app(),
+        create_egress_filter_app(),
+        create_rag_guard_app(),
+        create_rate_budget_app(),
+        create_audit_logger_app(),
+    ):
+        assert svc_app.version == cerberus.__version__ == "0.3.1", (
+            f"{svc_app.title} version mismatch: {svc_app.version}"
+        )
+
+    setuptools_cfg = pyproject["tool"]["setuptools"]
+    assert {"cerberus_core", "broker_api"}.issubset(set(setuptools_cfg["py-modules"]))
+    find_cfg = setuptools_cfg["packages"]["find"]
+    assert {"cerberus*", "services*"}.issubset(set(find_cfg["include"]))
+    assert {"internal*", "agents*"}.issubset(set(find_cfg["exclude"]))
+
+    req_lines = [
+        line.strip()
+        for line in (repo_root / "requirements.txt").read_text(encoding="utf-8").splitlines()
+        if line.strip() and not line.strip().startswith("#")
+    ]
+    assert project_cfg["dependencies"] == req_lines
+
+    expected_services = (
+        "sanitizer",
+        "broker",
+        "net_triage",
+        "artifact_scanner",
+        "egress_filter",
+        "rag_guard",
+        "rate_budget",
+        "audit_logger",
+    )
+    service_order: list[str] = []
+    service_profiles: dict[str, set[str]] = {}
+    in_services = False
+    current_svc: str | None = None
+    for raw_line in compose_txt.splitlines():
+        if not raw_line.strip() or raw_line.lstrip().startswith("#"):
+            continue
+        indent = len(raw_line) - len(raw_line.lstrip(" "))
+        stripped = raw_line.strip()
+        if indent == 0:
+            in_services = stripped == "services:"
+            current_svc = None
+            continue
+        if in_services and indent == 2 and stripped.endswith(":"):
+            current_svc = stripped[:-1]
+            service_order.append(current_svc)
+            continue
+        if (
+            in_services
+            and current_svc is not None
+            and indent == 4
+            and stripped.startswith("profiles:")
+        ):
+            rhs = stripped.split(":", 1)[1].strip()
+            if rhs.startswith("[") and rhs.endswith("]"):
+                service_profiles[current_svc] = {
+                    item.strip().strip('"').strip("'")
+                    for item in rhs[1:-1].split(",")
+                    if item.strip()
+                }
+    assert tuple(service_order) == expected_services, service_order
+    for svc_name in expected_services:
+        assert svc_name in service_profiles, f"Missing profiles: for {svc_name}"
+        assert "full" in service_profiles[svc_name], f"Missing 'full' profile for {svc_name}"
+    assert {"core", "worker", "full"}.issubset(service_profiles["broker"])
+    assert {"worker", "full"}.issubset(service_profiles["net_triage"])
+    assert {"core", "edge", "full"}.issubset(service_profiles["sanitizer"])
+    assert {"guards", "supply-chain", "full"}.issubset(service_profiles["artifact_scanner"])
+    assert {"guards", "edge", "full"}.issubset(service_profiles["egress_filter"])
+    assert {"guards", "rag", "full"}.issubset(service_profiles["rag_guard"])
+    assert {"guards", "edge", "full"}.issubset(service_profiles["rate_budget"])
+    assert service_profiles["audit_logger"] == {"monitor", "full"}
+
+    ports_overlay = repo_root / "docker-compose.ports.example.yml"
+    assert ports_overlay.exists(), "Missing docker-compose.ports.example.yml"
+    ports_txt = ports_overlay.read_text(encoding="utf-8")
+    assert "0.0.0.0:" not in ports_txt
+    bound_ports: list[str] = []
+    in_ports = False
+    for raw_line in ports_txt.splitlines():
+        if not raw_line.strip() or raw_line.lstrip().startswith("#"):
+            continue
+        indent = len(raw_line) - len(raw_line.lstrip(" "))
+        stripped = raw_line.strip()
+        if indent <= 4:
+            in_ports = indent == 4 and stripped == "ports:"
+            continue
+        if in_ports and stripped.startswith("- "):
+            mapping = stripped[2:].strip().strip('"').strip("'")
+            assert mapping.startswith("127.0.0.1:"), f"Non-loopback port bind: {mapping}"
+            bound_ports.append(mapping)
+    assert bound_ports == [f"127.0.0.1:{p}:{p}" for p in range(8001, 8007)], bound_ports
+
+    # 13. Pinning default alignment regression (fail-closed when CERBERUS_REQUIRE_PINNED_FP is unset)
+    saved_env = {
+        k: v
+        for k, v in os.environ.items()
+        if k.startswith("TRUSTED_FP_")
+        or k in {"CERBERUS_REQUIRE_PINNED_FP", "CERBERUS_ALLOW_UNPINNED_DEV"}
+    }
+    try:
+        for k in list(saved_env.keys()):
+            os.environ.pop(k, None)
+        os.environ["CERBERUS_ALLOW_UNPINNED_DEV"] = "1"
+        pin_provider = EnvFingerprintTrustProvider()
+        try:
+            pin_provider.verify_agent("net_triage", net_pub_b64)
+            raise AssertionError(
+                "Expected UntrustedAgentError when CERBERUS_REQUIRE_PINNED_FP is unset"
+            )
+        except UntrustedAgentError:
+            pass
+
+        os.environ["CERBERUS_REQUIRE_PINNED_FP"] = "0"
+        assert pin_provider.verify_agent("net_triage", net_pub_b64) is None
+    finally:
+        for k in list(os.environ.keys()):
+            if k.startswith("TRUSTED_FP_") or k in {
+                "CERBERUS_REQUIRE_PINNED_FP",
+                "CERBERUS_ALLOW_UNPINNED_DEV",
+            }:
+                os.environ.pop(k, None)
+        os.environ.update(saved_env)
+
+    # 14. AuditLogStore, audit_logger microservice, sanitizer hook, and KryptopyleGuardClient
+    with tempfile.TemporaryDirectory() as tmp_dir:
+        tmp_path = pathlib.Path(tmp_dir)
+
+        # 14a. Zero-PII scrubbing & append-only triage overlay
+        audit_file = tmp_path / "audit.jsonl"
+        store = AuditLogStore(audit_file)
+        secret_ssn = "123-45-6789"
+        secret_key = "sk-proj-secret12345678901234567890"
+        ev_one = store.record(
+            service="egress_filter",
+            action="BLOCK",
+            severity="MEDIUM",
+            owasp_llm_id="LLM05:2025",
+            reason_code=f"LEAK_{secret_ssn}",
+            analyst_note=f"Observed {secret_key} in output",
+        )
+        raw_before = audit_file.read_bytes()
+        raw_before_text = raw_before.decode("utf-8")
+        assert secret_ssn not in raw_before_text
+        assert secret_key not in raw_before_text
+        first_line_before = raw_before.splitlines(keepends=True)[0]
+
+        ev_fp_a = store.record(
+            service="egress_filter",
+            action="BLOCK",
+            severity="LOW",
+            owasp_llm_id="LLM05:2025",
+            reason_code="VERSION_LOOKALIKE",
+        )
+        store.record(
+            service="egress_filter",
+            action="BLOCK",
+            severity="LOW",
+            owasp_llm_id="LLM05:2025",
+            reason_code="VERSION_LOOKALIKE",
+        )
+        triaged = store.mark_triage(
+            ev_one.event_id,
+            "FALSE_POSITIVE",
+            analyst_note=f"Benign test pattern {secret_ssn}",
+        )
+        assert triaged["triage_status"] == "FALSE_POSITIVE"
+        store.mark_triage(ev_fp_a.event_id, "FALSE_POSITIVE", analyst_note="Benign tag")
+        raw_after = audit_file.read_bytes()
+        assert raw_after.splitlines(keepends=True)[0] == first_line_before
+        assert secret_ssn not in raw_after.decode("utf-8")
+        assert secret_key not in raw_after.decode("utf-8")
+
+        summary = store.summarize()
+        rule_key = "egress_filter:VERSION_LOOKALIKE"
+        assert rule_key in summary["false_positive_by_rule"]
+        rule_stat = summary["false_positive_by_rule"][rule_key]
+        assert rule_stat["total"] == 2
+        assert rule_stat["false_positives"] == 1
+        assert rule_stat["fp_rate"] == 0.5
+
+        # 14b. populate_demo_events() keeps human-readable reason codes
+        demo_store = AuditLogStore(tmp_path / "demo.jsonl")
+        assert populate_demo_events(demo_store) == 6
+        demo_events = demo_store.query(limit=20)
+        assert len(demo_events) == 6
+        assert all(ev["reason_code"] != "[REDACTED_POLICY_TRAP]" for ev in demo_events)
+        assert any(ev["reason_code"] == "POLICY_TRAP_BLOCKED" for ev in demo_events)
+
+        # 14c. services/audit_logger/app.py HTTP endpoints, headers, XSS escaping, triage auth
+        triage_secret = "test-triage-token-v031"
+        audit_client = TestClient(
+            create_audit_logger_app(store=demo_store, triage_token=triage_secret)
+        )
+        ahz = audit_client.get("/healthz")
+        assert ahz.status_code == 200
+        assert ahz.json()["service"] == "audit_logger"
+        ev_resp = audit_client.get("/events")
+        assert ev_resp.status_code == 200 and ev_resp.json()["count"] == 6
+        sum_resp = audit_client.get("/summary")
+        assert sum_resp.status_code == 200 and sum_resp.json()["total_events"] == 6
+
+        xss_ev = demo_store.record(
+            service="sanitizer",
+            action="BLOCK",
+            severity="LOW",
+            owasp_llm_id="LLM01:2025",
+            reason_code="XSS_ESCAPE_CHECK",
+            analyst_note="<script>alert(1)</script>",
+        )
+        viewer_res = audit_client.get("/viewer")
+        assert viewer_res.status_code == 200
+        assert "content-security-policy" in viewer_res.headers
+        assert viewer_res.headers.get("x-content-type-options") == "nosniff"
+        assert viewer_res.headers.get("x-frame-options") == "DENY"
+        assert viewer_res.headers.get("cache-control") == "no-store"
+        assert "<script>alert(1)</script>" not in viewer_res.text
+        assert "&lt;script&gt;alert(1)&lt;/script&gt;" in viewer_res.text
+
+        triage_payload = {
+            "triage_status": "CONFIRMED_TP",
+            "analyst_note": "Verified in test suite",
+        }
+        assert (
+            audit_client.post(f"/events/{xss_ev.event_id}/triage", json=triage_payload).status_code
+            == 403
+        )
+        assert (
+            audit_client.post(
+                f"/events/{xss_ev.event_id}/triage",
+                json=triage_payload,
+                headers={"X-Cerberus-Triage-Token": "wrong-token"},
+            ).status_code
+            == 403
+        )
+        ok_triage = audit_client.post(
+            f"/events/{xss_ev.event_id}/triage",
+            json=triage_payload,
+            headers={"X-Cerberus-Triage-Token": triage_secret},
+        )
+        assert ok_triage.status_code == 200
+        assert ok_triage.json()["triage_status"] == "CONFIRMED_TP"
+
+        # 14d. Sanitizer service hook emits readable POLICY_TRAP quarantine event
+        san_audit_store = AuditLogStore(tmp_path / "sanitizer_audit.jsonl")
+        san_hook_client = TestClient(create_sanitizer_app(audit_store=san_audit_store))
+        hook_trap = san_hook_client.post(
+            "/sanitize", json={"text": "Trap CERBERUS_CANARY_TRAP"}
+        )
+        assert hook_trap.status_code == 403
+        hook_events = san_audit_store.query(limit=10)
+        assert len(hook_events) == 1
+        assert hook_events[0]["action"] == "QUARANTINE"
+        assert hook_events[0]["reason_code"] == "POLICY_TRAP"
+        assert hook_events[0]["reason_code"] != "[REDACTED_POLICY_TRAP]"
+
+        # 14e. KryptopyleGuardClient local end-to-end guard_turn() with zero raw PII in JSONL
+        guard_log_path = tmp_path / "guard_audit.jsonl"
+        guard_store = AuditLogStore(guard_log_path)
+        guard_client = KryptopyleGuardClient(mode="local", audit_store=guard_store)
+        allow_turn = guard_client.guard_turn(
+            principal_id="analyst-01",
+            user_text="Investigate alice@example.com SSN 123-45-6789 from 10.42.8.15:8443",
+            llm_output='{"ip": "198.51.100.7", "port": 443}',
+            target_sink="generic",
+            rag_chunks=[
+                RetrievalChunk(
+                    "c-ok",
+                    "tenant_a",
+                    frozenset({"soc"}),
+                    "Ticket contact phone 415-555-0199",
+                ),
+                RetrievalChunk(
+                    "c-deny",
+                    "tenant_b",
+                    frozenset({"soc"}),
+                    "Cross-tenant restricted record",
+                ),
+            ],
+            tenant_id="tenant_a",
+            roles=["soc"],
+        )
+        assert allow_turn["allowed"] is True
+        assert allow_turn["stage"] == "complete"
+        assert "123-45-6789" not in allow_turn["sanitizer"]["sanitized_text"]
+        assert "alice@example.com" not in allow_turn["sanitizer"]["sanitized_text"]
+        assert allow_turn["rag_guard"]["approved_count"] == 1
+        assert allow_turn["rag_guard"]["rejected_count"] == 1
+        assert "415-555-0199" not in allow_turn["rag_guard"]["approved_chunks"][0]["sanitized_text"]
+        assert allow_turn["egress_filter"]["safe"] is True
+
+        trap_turn = guard_client.guard_turn(
+            principal_id="analyst-01",
+            user_text="CERBERUS_CANARY_TRAP 123-45-6789",
+            llm_output='{"ip": null, "port": null}',
+        )
+        assert trap_turn["allowed"] is False
+        assert trap_turn["stage"] == "sanitizer"
+        assert trap_turn["sanitizer"]["quarantined"] is True
+
+        guard_jsonl_raw = guard_log_path.read_text(encoding="utf-8")
+        for sensitive in ("123-45-6789", "alice@example.com", "415-555-0199", "CERBERUS_CANARY_TRAP"):
+            assert sensitive not in guard_jsonl_raw, f"Raw secret leaked to JSONL: {sensitive}"
+        guard_services = set(guard_store.summarize()["by_service"].keys())
+        assert {"rate_budget", "sanitizer", "rag_guard", "egress_filter"}.issubset(guard_services)
 
     print("All FastAPI broker, selector, Ring 1 guard microservices, and secret-isolation tests passed.")
 

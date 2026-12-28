@@ -12,6 +12,7 @@ x-service-hardening: &service_hardening
 services:
   sanitizer:
     <<: *service_hardening
+    profiles: ["core", "edge", "full"]
     build:
       context: .
       dockerfile: services/sanitizer/Dockerfile
@@ -28,6 +29,7 @@ services:
 
   broker:
     <<: *service_hardening
+    profiles: ["core", "worker", "full"]
     mem_limit: 512m
     build:
       context: .
@@ -51,6 +53,7 @@ services:
 
   net_triage:
     <<: *service_hardening
+    profiles: ["worker", "full"]
     build:
       context: .
       dockerfile: services/workers/net_triage/Dockerfile
@@ -66,6 +69,7 @@ services:
 
   artifact_scanner:
     <<: *service_hardening
+    profiles: ["guards", "supply-chain", "full"]
     build:
       context: .
       dockerfile: services/artifact_scanner/Dockerfile
@@ -81,6 +85,7 @@ services:
 
   egress_filter:
     <<: *service_hardening
+    profiles: ["guards", "edge", "full"]
     build:
       context: .
       dockerfile: services/egress_filter/Dockerfile
@@ -96,6 +101,7 @@ services:
 
   rag_guard:
     <<: *service_hardening
+    profiles: ["guards", "rag", "full"]
     build:
       context: .
       dockerfile: services/rag_guard/Dockerfile
@@ -111,6 +117,7 @@ services:
 
   rate_budget:
     <<: *service_hardening
+    profiles: ["guards", "edge", "full"]
     build:
       context: .
       dockerfile: services/rate_budget/Dockerfile
@@ -118,6 +125,24 @@ services:
       - CERBERUS_PROFILE=${CERBERUS_PROFILE:-homelab_base}
     healthcheck:
       test: ["CMD", "python", "-c", "import urllib.request; urllib.request.urlopen('http://127.0.0.1:8005/healthz', timeout=2)"]
+      interval: 15s
+      timeout: 3s
+      retries: 3
+    networks:
+      - cerberus_internal
+
+  audit_logger:
+    <<: *service_hardening
+    profiles: ["monitor", "full"]
+    build:
+      context: .
+      dockerfile: services/audit_logger/Dockerfile
+    environment:
+      - CERBERUS_PROFILE=${CERBERUS_PROFILE:-homelab_base}
+      - CERBERUS_AUDIT_LOG_PATH=${CERBERUS_AUDIT_LOG_PATH:-/tmp/kryptopyle_audit.jsonl}
+      - CERBERUS_AUDIT_TRIAGE_TOKEN=${CERBERUS_AUDIT_TRIAGE_TOKEN:-}
+    healthcheck:
+      test: ["CMD", "python", "-c", "import urllib.request; urllib.request.urlopen('http://127.0.0.1:8006/healthz', timeout=2)"]
       interval: 15s
       timeout: 3s
       retries: 3

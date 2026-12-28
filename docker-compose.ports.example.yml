@@ -1,0 +1,48 @@
+# Optional loopback-only port overlay for testing standalone services from the host.
+# Usage:
+#   docker compose -f docker-compose.yml -f docker-compose.ports.example.yml --profile guards up --build
+# WARNING: Never bind these ports to 0.0.0.0 without TLS and authentication in front.
+# broker_ingress is attached ONLY in this local-dev overlay because Docker drops published host ports on `internal: true`-only services; docker-compose.yml itself stays zero-ingress for all non-broker services.
+
+services:
+  sanitizer:
+    ports:
+      - "127.0.0.1:8001:8001"
+    networks:
+      - broker_ingress
+      - cerberus_internal
+
+  artifact_scanner:
+    ports:
+      - "127.0.0.1:8002:8002"
+    networks:
+      - broker_ingress
+      - cerberus_internal
+
+  egress_filter:
+    ports:
+      - "127.0.0.1:8003:8003"
+    networks:
+      - broker_ingress
+      - cerberus_internal
+
+  rag_guard:
+    ports:
+      - "127.0.0.1:8004:8004"
+    networks:
+      - broker_ingress
+      - cerberus_internal
+
+  rate_budget:
+    ports:
+      - "127.0.0.1:8005:8005"
+    networks:
+      - broker_ingress
+      - cerberus_internal
+
+  audit_logger:
+    ports:
+      - "127.0.0.1:8006:8006"
+    networks:
+      - broker_ingress
+      - cerberus_internal

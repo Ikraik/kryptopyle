@@ -16,6 +16,8 @@ from typing import Any, Dict, Optional, Tuple
 from fastapi import FastAPI, HTTPException
 from pydantic import BaseModel, Field
 
+from cerberus import __version__
+from cerberus.audit_log import AuditLogStore, get_audit_store_from_env
 from cerberus.crypto import (
     UntrustedAgentError,
     create_batch_session,
@@ -62,7 +64,12 @@ class EnvFingerprintTrustProvider:
         self, agent_id: str, agent_pub_b64: str
     ) -> Optional[Tuple[str, ...]]:
         trusted = self._trusted_map()
-        require_pinned = _env_truthy("CERBERUS_REQUIRE_PINNED_FP")
+        raw_req = os.getenv("CERBERUS_REQUIRE_PINNED_FP")
+        require_pinned = (
+            True
+            if raw_req is None or not raw_req.strip()
+            else raw_req.strip().lower() in {"1", "true", "yes"}
+        )
         allow_dev_unpinned = _env_truthy("CERBERUS_ALLOW_UNPINNED_DEV")
 
         # Validate public key encoding & low-order point checks unconditionally
@@ -192,6 +199,7 @@ def create_broker_app(
     trust_provider: Optional[TrustProvider] = None,
     ttl_seconds: int = TTL_SECONDS,
     selection: Optional[RuntimeSelection] = None,
+    audit_store: Optional[AuditLogStore] = None,
 ) -> FastAPI:
     active_vault: VaultBackend = vault if vault is not None else InMemoryTTLVault()
     active_trust: TrustProvider = (
@@ -200,8 +208,11 @@ def create_broker_app(
     active_sel: RuntimeSelection = (
         selection if selection is not None else select_runtime_profile()
     )
+    active_audit: Optional[AuditLogStore] = (
+        audit_store if audit_store is not None else get_audit_store_from_env()
+    )
 
-    service = FastAPI(title="Kryptopyle Key-Wrap Broker", version="0.3.1")
+    service = FastAPI(title="Kryptopyle Key-Wrap Broker", version=__version__)
     service.add_middleware(
         SecurityAndBodyLimitMiddleware,
         max_body_bytes=(active_sel.max_payload_bytes * 2) + 4096,
@@ -209,6 +220,15 @@ def create_broker_app(
     service.state.vault = active_vault
     service.state.trust_provider = active_trust
     service.state.selection = active_sel
+    service.state.audit_store = active_audit
+
+    def _emit_audit(**kwargs: Any) -> None:
+        if active_audit is None:
+            return
+        try:
+            active_audit.record(**kwargs)
+        except Exception:
+            pass
 
     def _enforce_edge_service_gate() -> None:
         if not active_sel.is_service_enabled("broker"):
@@ -237,6 +257,7 @@ def create_broker_app(
 
     @service.post("/ingest")
     def ingest(req: IngestRequest) -> Dict[str, Any]:
+        t0 = time.perf_counter()
         _enforce_edge_service_gate()
         if len(req.text.encode("utf-8")) > active_sel.max_payload_bytes:
             raise HTTPException(
@@ -244,28 +265,64 @@ def create_broker_app(
                 detail=f"Payload exceeds {active_sel.profile.value} limit ({active_sel.max_payload_bytes} bytes)",
             )
         try:
-            return active_vault.ingest(req.text, ttl_seconds=ttl_seconds)
+            entry = active_vault.ingest(req.text, ttl_seconds=ttl_seconds)
         except QuarantineError as exc:
+            _emit_audit(
+                service="broker",
+                action="QUARANTINE",
+                severity="HIGH",
+                owasp_llm_id="LLM01:2025",
+                mitre_atlas_tactic="AML.TA0005",
+                reason_code="POLICY_TRAP",
+                latency_ms=round((time.perf_counter() - t0) * 1000.0, 3),
+            )
             raise HTTPException(
                 status_code=403, detail="Input quarantined by security policy"
             ) from exc
+        _emit_audit(
+            service="broker",
+            action="ALLOW",
+            severity="INFO",
+            owasp_llm_id="LLM02:2025",
+            run_tag=str(entry.get("run_tag", "")),
+            reason_code="VAULT_INGESTED",
+            latency_ms=round((time.perf_counter() - t0) * 1000.0, 3),
+        )
+        return entry
 
     @service.post("/wrap/{agent_id}")
     def wrap_for_agent(agent_id: str, req: WrapRequest) -> Dict[str, Any]:
+        t0 = time.perf_counter()
         _enforce_edge_service_gate()
         norm_agent = agent_id.strip().lower()
+
+        def _audit_wrap_block(severity: str, reason_code: str) -> None:
+            _emit_audit(
+                service="broker",
+                action="BLOCK",
+                severity=severity,
+                owasp_llm_id="LLM06:2025",
+                principal_id=norm_agent,
+                reason_code=reason_code,
+                latency_ms=round((time.perf_counter() - t0) * 1000.0, 3),
+            )
+
         try:
             chosen_cipher = active_sel.negotiate_cipher(req.cipher)
         except ValueError as exc:
+            _audit_wrap_block("LOW", "WRAP_INVALID")
             raise HTTPException(status_code=400, detail=str(exc)) from exc
         except PermissionError as exc:
+            _audit_wrap_block("HIGH", "WRAP_DENIED")
             raise HTTPException(status_code=403, detail=str(exc)) from exc
 
         try:
             lease_scopes = active_trust.verify_agent(norm_agent, req.agent_pub_b64)
         except UntrustedAgentError as exc:
+            _audit_wrap_block("HIGH", "WRAP_DENIED")
             raise HTTPException(status_code=403, detail=str(exc)) from exc
         except (ValueError, binascii.Error) as exc:
+            _audit_wrap_block("LOW", "WRAP_INVALID")
             raise HTTPException(status_code=400, detail=str(exc)) from exc
 
         try:
@@ -275,12 +332,15 @@ def create_broker_app(
                 allowed_kinds_override=lease_scopes,
             )
         except KeyError as exc:
+            _audit_wrap_block("LOW", "INGEST_NOT_FOUND")
             raise HTTPException(
                 status_code=404, detail="Ingest ID not found or expired"
             ) from exc
         except LookupError as exc:
+            _audit_wrap_block("LOW", "AGENT_NOT_FOUND")
             raise HTTPException(status_code=404, detail=str(exc)) from exc
         except PermissionError as exc:
+            _audit_wrap_block("HIGH", "WRAP_DENIED")
             raise HTTPException(status_code=403, detail=str(exc)) from exc
 
         effective_ttl = ttl_seconds
@@ -298,8 +358,19 @@ def create_broker_app(
                 cipher=chosen_cipher,
             )
         except (ValueError, binascii.Error) as exc:
+            _audit_wrap_block("LOW", "WRAP_INVALID")
             raise HTTPException(status_code=400, detail=str(exc)) from exc
-        return wrap_with_session(session, view)
+        bundle = wrap_with_session(session, view)
+        _emit_audit(
+            service="broker",
+            action="UNWRAP",
+            severity="INFO",
+            owasp_llm_id="LLM06:2025",
+            principal_id=norm_agent,
+            reason_code=f"SCOPED_WRAP:{chosen_cipher}",
+            latency_ms=round((time.perf_counter() - t0) * 1000.0, 3),
+        )
+        return bundle
 
     return service
 

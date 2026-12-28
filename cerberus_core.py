@@ -323,6 +323,26 @@ def run_tests() -> None:
     assert limiter.check_and_consume("user_1", "world", requested_max_tokens=64).allowed is True
     assert limiter.check_and_consume("user_1", "third", requested_max_tokens=64).allowed is False
 
+    # 9. Top-level preflight API exports from cerberus package
+    from cerberus import PreflightCheck, PreflightReport, run_preflight_checks
+
+    assert isinstance(PreflightCheck, type) and isinstance(PreflightReport, type)
+    assert callable(run_preflight_checks)
+    preflight_sample = run_preflight_checks(
+        env={"CERBERUS_PROFILE": "homelab_base"},
+        services=("sanitizer", "egress_filter"),
+    )
+    assert isinstance(preflight_sample, PreflightReport)
+    assert preflight_sample.ok is True
+    assert all(isinstance(chk, PreflightCheck) for chk in preflight_sample.checks)
+
+    # 10. Top-level v0.3.1 version & Ring 1 governance/client lazy exports
+    from cerberus import AuditEvent, AuditLogStore, KryptopyleGuardClient, __version__
+
+    assert __version__ == "0.3.1"
+    assert isinstance(AuditEvent, type) and isinstance(AuditLogStore, type)
+    assert isinstance(KryptopyleGuardClient, type)
+
     print("All cerberus_core tests passed!")
 
 

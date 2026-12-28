@@ -2,11 +2,15 @@
 
 from __future__ import annotations
 
+import time
+from collections import Counter
 from typing import Any, Dict, Optional
 
 from fastapi import FastAPI, HTTPException
 from pydantic import BaseModel, Field
 
+from cerberus import __version__
+from cerberus.audit_log import AuditLogStore, get_audit_store_from_env
 from cerberus.sanitizer import sanitize_single_pass
 from cerberus.selector import RuntimeSelection, select_runtime_profile
 from services._http_guards import SecurityAndBodyLimitMiddleware
@@ -17,14 +21,29 @@ class SanitizeRequest(BaseModel):
     run_tag: Optional[str] = Field(default=None, pattern=r"^[A-Za-z0-9_-]{1,32}$")
 
 
-def create_sanitizer_app(selection: Optional[RuntimeSelection] = None) -> FastAPI:
+def create_sanitizer_app(
+    selection: Optional[RuntimeSelection] = None,
+    audit_store: Optional[AuditLogStore] = None,
+) -> FastAPI:
     active_sel = selection if selection is not None else select_runtime_profile()
-    service = FastAPI(title="Kryptopyle Sanitizer Service", version="0.3.1")
+    active_audit: Optional[AuditLogStore] = (
+        audit_store if audit_store is not None else get_audit_store_from_env()
+    )
+    service = FastAPI(title="Kryptopyle Sanitizer Service", version=__version__)
     service.add_middleware(
         SecurityAndBodyLimitMiddleware,
         max_body_bytes=(active_sel.max_payload_bytes * 2) + 4096,
     )
     service.state.selection = active_sel
+    service.state.audit_store = active_audit
+
+    def _emit_audit(**kwargs: Any) -> None:
+        if active_audit is None:
+            return
+        try:
+            active_audit.record(**kwargs)
+        except Exception:
+            pass
 
     @service.get("/healthz")
     def healthz() -> Dict[str, Any]:
@@ -42,6 +61,7 @@ def create_sanitizer_app(selection: Optional[RuntimeSelection] = None) -> FastAP
 
     @service.post("/sanitize")
     def sanitize(req: SanitizeRequest) -> Dict[str, Any]:
+        t0 = time.perf_counter()
         if not active_sel.is_service_enabled("sanitizer"):
             raise HTTPException(
                 status_code=503,
@@ -57,9 +77,29 @@ def create_sanitizer_app(selection: Optional[RuntimeSelection] = None) -> FastAP
         except ValueError as exc:
             raise HTTPException(status_code=400, detail=str(exc)) from exc
         if res.quarantined:
+            _emit_audit(
+                service="sanitizer",
+                action="QUARANTINE",
+                severity="HIGH",
+                owasp_llm_id="LLM01:2025",
+                mitre_atlas_tactic="AML.TA0005",
+                nist_ai_rmf_function="MANAGE",
+                reason_code="POLICY_TRAP",
+                latency_ms=round((time.perf_counter() - t0) * 1000.0, 3),
+            )
             raise HTTPException(
                 status_code=403, detail="Input quarantined by security policy"
             )
+        _emit_audit(
+            service="sanitizer",
+            action="ALLOW",
+            severity="INFO",
+            owasp_llm_id="LLM02:2025" if res.vault else "NONE",
+            redacted_kind_counts=dict(Counter(res.kinds.values())),
+            run_tag=res.run_tag,
+            reason_code="SANITIZED" if res.vault else "CLEAN",
+            latency_ms=round((time.perf_counter() - t0) * 1000.0, 3),
+        )
         return {
             "run_tag": res.run_tag,
             "sanitized_text": res.sanitized_text,

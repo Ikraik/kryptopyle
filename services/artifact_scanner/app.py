@@ -4,12 +4,15 @@ from __future__ import annotations
 
 import base64
 import binascii
+import time
 from typing import Any, Dict, List, Optional
 
 from fastapi import FastAPI, HTTPException
 from pydantic import BaseModel, Field
 
+from cerberus import __version__
 from cerberus.artifact_scanner import ArtifactFormatScanner, ModelArtifactReport
+from cerberus.audit_log import AuditLogStore, get_audit_store_from_env
 from cerberus.selector import RuntimeSelection, select_runtime_profile
 from services._http_guards import SecurityAndBodyLimitMiddleware
 
@@ -32,18 +35,31 @@ class GenerateBomRequest(BaseModel):
 def create_artifact_scanner_app(
     selection: Optional[RuntimeSelection] = None,
     allow_pickle_formats: bool = False,
+    audit_store: Optional[AuditLogStore] = None,
 ) -> FastAPI:
     active_sel = selection if selection is not None else select_runtime_profile()
+    active_audit: Optional[AuditLogStore] = (
+        audit_store if audit_store is not None else get_audit_store_from_env()
+    )
     scanner = ArtifactFormatScanner(allow_pickle_formats=allow_pickle_formats)
     max_b64_len = ((active_sel.max_payload_bytes + 2) // 3) * 4
 
-    service = FastAPI(title="Kryptopyle Artifact Scanner Service", version="0.3.1")
+    service = FastAPI(title="Kryptopyle Artifact Scanner Service", version=__version__)
     service.add_middleware(
         SecurityAndBodyLimitMiddleware,
         max_body_bytes=(max_b64_len * 4) + 16384,
     )
     service.state.selection = active_sel
     service.state.scanner = scanner
+    service.state.audit_store = active_audit
+
+    def _emit_audit(**kwargs: Any) -> None:
+        if active_audit is None:
+            return
+        try:
+            active_audit.record(**kwargs)
+        except Exception:
+            pass
 
     def _decode_bounded(b64_data: str) -> bytes:
         if len(b64_data) > max_b64_len:
@@ -85,16 +101,36 @@ def create_artifact_scanner_app(
 
     @service.post("/scan-artifact")
     def scan_artifact(req: ArtifactScanItem) -> Dict[str, Any]:
+        t0 = time.perf_counter()
         raw = _decode_bounded(req.content_b64)
         report = scanner.scan_bytes(
             name=req.name,
             raw_bytes=raw,
             expected_sha256=req.expected_sha256,
         )
+        if not report.approved:
+            _emit_audit(
+                service="artifact_scanner",
+                action="SCAN_REJECT",
+                severity="HIGH",
+                owasp_llm_id="LLM03:2025",
+                reason_code="ARTIFACT_REJECTED",
+                latency_ms=round((time.perf_counter() - t0) * 1000.0, 3),
+            )
+        else:
+            _emit_audit(
+                service="artifact_scanner",
+                action="ALLOW",
+                severity="INFO",
+                owasp_llm_id="LLM03:2025",
+                reason_code="ARTIFACT_APPROVED",
+                latency_ms=round((time.perf_counter() - t0) * 1000.0, 3),
+            )
         return report.to_dict()
 
     @service.post("/generate-bom")
     def generate_bom(req: GenerateBomRequest) -> Dict[str, Any]:
+        t0 = time.perf_counter()
         reports: List[ModelArtifactReport] = []
         total_decoded = 0
         agg_limit = active_sel.max_payload_bytes * 4
@@ -113,12 +149,23 @@ def create_artifact_scanner_app(
                     expected_sha256=item.expected_sha256,
                 )
             )
-        return scanner.build_ai_bom(
+        bom = scanner.build_ai_bom(
             system_name=req.system_name,
             artifacts=reports,
             plugins=req.plugins,
             license_id=req.license_id,
         )
+        approved = bool(bom["approved"])
+        _emit_audit(
+            service="artifact_scanner",
+            action="ALLOW" if approved else "SCAN_REJECT",
+            severity="INFO" if approved else "HIGH",
+            owasp_llm_id="LLM03:2025",
+            nist_ai_rmf_function="MAP",
+            reason_code="AI_BOM_GENERATED",
+            latency_ms=round((time.perf_counter() - t0) * 1000.0, 3),
+        )
+        return bom
 
     return service
 

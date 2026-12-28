@@ -29,10 +29,21 @@ jobs:
         with:
           python-version: "3.12"
       - run: pip install -r requirements.txt
+      - name: Validate pyproject.toml and editable install
+        run: |
+          python3 -c "import tomllib; tomllib.load(open('pyproject.toml', 'rb'))"
+          pip install --no-deps -e .
       - run: python3 cerberus_core.py
       - run: python3 test_broker_api.py
+      - name: Run preflight check
+        run: python3 -m cerberus.preflight --services sanitizer,egress_filter --json
+      - name: Audit log CLI smoke check
+        run: python3 -m cerberus.audit_log --help
       - name: Validate Docker Compose syntax
         env:
           TRUSTED_FP_NET_TRIAGE: "0000000000000000000000000000000000000000000000000000000000000000"
           NET_TRIAGE_PRIV_B64: "AAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAA="
-        run: docker compose config --quiet
+        run: |
+          for profile in core guards edge worker supply-chain rag monitor full; do
+            docker compose --profile "$profile" config --quiet
+          done
