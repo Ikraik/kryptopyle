@@ -4,6 +4,9 @@ from __future__ import annotations
 
 import base64
 import binascii
+import os
+import sys
+import threading
 import time
 from typing import Any, Dict, List, Optional
 
@@ -44,7 +47,18 @@ def create_artifact_scanner_app(
     scanner = ArtifactFormatScanner(allow_pickle_formats=allow_pickle_formats)
     max_b64_len = ((active_sel.max_payload_bytes + 2) // 3) * 4
 
-    service = FastAPI(title="Kryptopyle Artifact Scanner Service", version=__version__)
+    enable_docs = os.getenv("CERBERUS_ENABLE_OPENAPI_DOCS", "").strip().lower() in {
+        "1",
+        "true",
+        "yes",
+    }
+    service = FastAPI(
+        title="Kryptopyle Artifact Scanner Service",
+        version=__version__,
+        docs_url="/docs" if enable_docs else None,
+        redoc_url="/redoc" if enable_docs else None,
+        openapi_url="/openapi.json" if enable_docs else None,
+    )
     service.add_middleware(
         SecurityAndBodyLimitMiddleware,
         max_body_bytes=(max_b64_len * 4) + 16384,
@@ -53,13 +67,22 @@ def create_artifact_scanner_app(
     service.state.scanner = scanner
     service.state.audit_store = active_audit
 
+    audit_warn_lock = threading.Lock()
+    last_audit_warn = [0.0]
+
     def _emit_audit(**kwargs: Any) -> None:
         if active_audit is None:
             return
         try:
             active_audit.record(**kwargs)
-        except Exception:
-            pass
+        except Exception as exc:
+            now_m = time.monotonic()
+            with audit_warn_lock:
+                if now_m - last_audit_warn[0] >= 60.0:
+                    last_audit_warn[0] = now_m
+                    sys.stderr.write(
+                        f"[kryptopyle:artifact_scanner] audit write failed: {type(exc).__name__}\n"
+                    )
 
     def _decode_bounded(b64_data: str) -> bytes:
         if len(b64_data) > max_b64_len:
@@ -122,7 +145,7 @@ def create_artifact_scanner_app(
                 service="artifact_scanner",
                 action="ALLOW",
                 severity="INFO",
-                owasp_llm_id="LLM03:2025",
+                owasp_llm_id="NONE",
                 reason_code="ARTIFACT_APPROVED",
                 latency_ms=round((time.perf_counter() - t0) * 1000.0, 3),
             )
@@ -131,6 +154,11 @@ def create_artifact_scanner_app(
     @service.post("/generate-bom")
     def generate_bom(req: GenerateBomRequest) -> Dict[str, Any]:
         t0 = time.perf_counter()
+        if len(req.plugins) > 64 or any(len(v) > 64 for v in req.plugins.values()):
+            raise HTTPException(
+                status_code=400,
+                detail="plugins map exceeds allowed count limits (max 64 plugins, 64 scopes each)",
+            )
         reports: List[ModelArtifactReport] = []
         total_decoded = 0
         agg_limit = active_sel.max_payload_bytes * 4
@@ -160,7 +188,7 @@ def create_artifact_scanner_app(
             service="artifact_scanner",
             action="ALLOW" if approved else "SCAN_REJECT",
             severity="INFO" if approved else "HIGH",
-            owasp_llm_id="LLM03:2025",
+            owasp_llm_id="NONE" if approved else "LLM03:2025",
             nist_ai_rmf_function="MAP",
             reason_code="AI_BOM_GENERATED",
             latency_ms=round((time.perf_counter() - t0) * 1000.0, 3),

@@ -5,12 +5,13 @@ from __future__ import annotations
 import hashlib
 import io
 import json
-import math
 import pickletools
+import re
 import secrets
 import struct
 import time
 import zipfile
+import zlib
 from dataclasses import dataclass
 from typing import Any, Dict, Iterable, List, Mapping, Optional, Sequence, Tuple
 
@@ -77,8 +78,14 @@ _HIGH_RISK_PLUGIN_PERMS = frozenset(
     {
         "*",
         "admin",
+        "root",
+        "shell",
+        "exec",
+        "sudo",
+        "db:write",
         "shell:exec",
         "fs:write_all",
+        "fs:delete",
         "net:unrestricted_egress",
         "db:drop",
         "db:delete",
@@ -89,16 +96,42 @@ _HIGH_RISK_PLUGIN_PERMS = frozenset(
 _HIGH_RISK_PERM_PREFIXES = (
     "shell:",
     "fs:write",
+    "fs:delete",
     "iam:",
     "db:drop",
     "db:delete",
     "net:unrestricted",
     "exec:",
     "admin:",
+    "system:",
+    "process:",
+    "secrets:",
+    "code:",
+    "sql:write",
+)
+
+_BLOCKED_ZIP_EXTENSIONS = (
+    ".py",
+    ".pyc",
+    ".pyo",
+    ".so",
+    ".dll",
+    ".dylib",
+    ".pyd",
+    ".sh",
+    ".exe",
+    ".bat",
+    ".ps1",
+)
+
+_GGUF_SSTI_RE = re.compile(
+    r"(?:__class__|__mro__|__subclasses__|__globals__|__builtins__|__import__|__init__|__dict__|__base__|\|\s*attr\b|\\x5f|\{%\s*(?:import|macro|call)\b|_TemplateReference|\bcycler\b|\bjoiner\b|\bnamespace\b|\blipsum\b|os\.popen|\bsubprocess\b)",
+    re.IGNORECASE,
 )
 
 _MAX_ZIP_ENTRIES = 256
-_MAX_ZIP_UNCOMPRESSED_BYTES = 16 * 1024 * 1024
+_MAX_ZIP_UNCOMPRESSED_BYTES = 8 * 1024 * 1024
+_MAX_SAFETENSORS_ELEMENTS = 10**12
 
 
 @dataclass(frozen=True)
@@ -210,23 +243,66 @@ class ArtifactFormatScanner:
                         f"ZIP archive entry count {len(infos)} exceeds limit {_MAX_ZIP_ENTRIES}"
                     )
                     return "zip_archive"
+                seen_names: set[str] = set()
                 total_uncompressed = 0
+                zip_bomb_hit = False
                 for info in infos:
-                    if info.file_size < 0 or info.file_size > _MAX_ZIP_UNCOMPRESSED_BYTES:
-                        issues.append(
-                            f"ZIP member '{info.filename}' exceeds uncompressed size limit"
-                        )
+                    fname = info.filename
+                    norm_name = fname.replace("\\", "/")
+                    if (
+                        norm_name.startswith("/")
+                        or ".." in norm_name.split("/")
+                        or re.match(r"^[A-Za-z]:", fname)
+                    ):
+                        issues.append(f"ZIP member '{fname}' uses unsafe path traversal")
                         continue
-                    total_uncompressed += info.file_size
-                    if total_uncompressed > _MAX_ZIP_UNCOMPRESSED_BYTES:
-                        issues.append("ZIP archive total uncompressed size exceeds limit (zip-bomb guard)")
+                    dedup_key = norm_name.lower()
+                    if dedup_key in seen_names:
+                        issues.append(f"ZIP archive contains duplicate member '{fname}'")
+                        continue
+                    seen_names.add(dedup_key)
+                    lower_member = fname.lower()
+                    if lower_member.endswith(_BLOCKED_ZIP_EXTENSIONS):
+                        issues.append(f"ZIP archive contains executable/script member '{fname}'")
+                    if zip_bomb_hit:
+                        continue
+                    # Stream-read in 64 KiB chunks and count actual bytes (never trust central-dir file_size)
+                    chunks: List[bytes] = []
+                    member_bytes_len = 0
+                    with zf.open(info, "r") as member_fh:
+                        while True:
+                            chunk = member_fh.read(65536)
+                            if not chunk:
+                                break
+                            member_bytes_len += len(chunk)
+                            total_uncompressed += len(chunk)
+                            if total_uncompressed > _MAX_ZIP_UNCOMPRESSED_BYTES:
+                                issues.append(
+                                    "ZIP archive actual uncompressed size exceeds limit (zip-bomb guard)"
+                                )
+                                zip_bomb_hit = True
+                                break
+                            chunks.append(chunk)
+                    if zip_bomb_hit:
                         break
-                    if info.filename.lower().endswith((".pkl", ".pickle")):
-                        member_bytes = zf.read(info)
+                    member_bytes = b"".join(chunks)
+                    if _has_embedded_zip(member_bytes):
+                        issues.append(f"ZIP member '{fname}' contains nested ZIP signature")
+                    looks_pickle = (
+                        lower_member.endswith((".pkl", ".pickle"))
+                        or (
+                            len(member_bytes) >= 2
+                            and member_bytes[0] == 0x80
+                            and 0 <= member_bytes[1] <= 5
+                        )
+                        or _looks_like_proto0_pickle(member_bytes)
+                        or (self.allow_pickle_formats and member_bytes.endswith(b"."))
+                    )
+                    if looks_pickle:
                         for f_msg in self.scan_pickle_opcodes(member_bytes):
-                            issues.append(f"Archive member '{info.filename}': {f_msg}")
-        except zipfile.BadZipFile as exc:
-            issues.append(f"Malformed ZIP model archive: {exc}")
+                            issues.append(f"Archive member '{fname}': {f_msg}")
+        except (zipfile.BadZipFile, RuntimeError, NotImplementedError, zlib.error, EOFError, OSError) as exc:
+            issues.append(f"Malformed or unsupported ZIP model archive: {exc}")
         return "pytorch_zip"
 
     def scan_bytes(
@@ -259,7 +335,7 @@ class ArtifactFormatScanner:
                 issues=tuple(issues),
             )
 
-        # 2. GGUF header inspection (reject polyglots and pickle-extension spoofing)
+        # 2. GGUF header inspection (reject polyglots, SSTI templates, and pickle-extension spoofing)
         if raw_bytes[:4] == b"GGUF" and len(raw_bytes) >= 8:
             if lower_name.endswith(_PICKLE_EXTENSIONS):
                 issues.append("Extension mismatch: pickle/checkpoint filename claims GGUF header")
@@ -272,6 +348,24 @@ class ArtifactFormatScanner:
                 issues.append("Truncated GGUF v2/v3 header (expected >= 24 bytes)")
             elif version == 1 and len(raw_bytes) < 16:
                 issues.append("Truncated GGUF v1 header (expected >= 16 bytes)")
+            else:
+                if version in {2, 3}:
+                    tensor_cnt, kv_cnt = struct.unpack("<QQ", raw_bytes[8:24])
+                    hdr_len = 24
+                else:
+                    tensor_cnt, kv_cnt = struct.unpack("<II", raw_bytes[8:16])
+                    hdr_len = 16
+                if tensor_cnt > 10_000_000 or kv_cnt > 10_000_000:
+                    issues.append("Suspicious GGUF header tensor/metadata count exceeds ceiling")
+                trailing = raw_bytes[hdr_len:]
+                if tensor_cnt == 0 and kv_cnt == 0 and any(trailing):
+                    issues.append("GGUF declares zero tensors/KV pairs but carries non-zero trailing data")
+                elif (tensor_cnt > 0 or kv_cnt > 0) and len(trailing) == 0:
+                    issues.append("Truncated GGUF payload: header claims tensors or metadata with zero body bytes")
+                if kv_cnt > 0 or any(trailing):
+                    text_probe = trailing.decode("utf-8", errors="ignore")
+                    if _GGUF_SSTI_RE.search(text_probe):
+                        issues.append("Suspicious Jinja2/SSTI template expression detected in GGUF metadata")
             return ModelArtifactReport(
                 name=name,
                 detected_format="gguf",
@@ -288,14 +382,14 @@ class ArtifactFormatScanner:
             or _looks_like_proto0_pickle(raw_bytes)
         )
         if is_pickle:
+            if not self.allow_pickle_formats:
+                issues.append(
+                    "Pickle serialization rejected by default; use Safetensors or GGUF"
+                )
+            issues.extend(self.scan_pickle_opcodes(raw_bytes))
             if has_zip_sig:
+                issues.append("Polyglot artifact rejected: embedded ZIP archive inside pickle payload")
                 self._scan_zip_archive(raw_bytes, issues)
-            else:
-                if not self.allow_pickle_formats:
-                    issues.append(
-                        "Pickle serialization rejected by default; use Safetensors or GGUF"
-                    )
-                issues.extend(self.scan_pickle_opcodes(raw_bytes))
             return ModelArtifactReport(
                 name=name,
                 detected_format="pickle",
@@ -334,6 +428,13 @@ class ArtifactFormatScanner:
 
                     if isinstance(parsed, dict):
                         payload_len = len(raw_bytes) - 8 - header_len
+                        if "__metadata__" in parsed:
+                            md = parsed["__metadata__"]
+                            if not isinstance(md, dict) or any(
+                                not isinstance(k, str) or not isinstance(v, str)
+                                for k, v in md.items()
+                            ):
+                                issues.append("Invalid Safetensors __metadata__ (expected dict[str, str])")
                         tensors = [k for k in parsed.keys() if k != "__metadata__"]
                         if not tensors:
                             issues.append("Safetensors header contains zero tensors")
@@ -362,14 +463,24 @@ class ArtifactFormatScanner:
                                     f"Out-of-bounds Safetensors data_offsets {offsets} on '{t_name}' (payload={payload_len})"
                                 )
                                 continue
-                            if shape is not None:
-                                if (
-                                    not isinstance(shape, list)
-                                    or any(isinstance(d, bool) or not isinstance(d, int) or d < 0 for d in shape)
-                                ):
-                                    issues.append(f"Invalid Safetensors shape on '{t_name}'")
-                                else:
-                                    expected_bytes = math.prod(shape) * _SAFETENSORS_DTYPE_BYTES[dtype]
+                            if (
+                                not isinstance(shape, list)
+                                or any(isinstance(d, bool) or not isinstance(d, int) or d < 0 for d in shape)
+                            ):
+                                issues.append(f"Missing or invalid Safetensors shape on '{t_name}'")
+                            else:
+                                elem_count = 1
+                                shape_overflow = False
+                                for dim in shape:
+                                    elem_count *= dim
+                                    if elem_count > _MAX_SAFETENSORS_ELEMENTS:
+                                        issues.append(
+                                            f"Safetensors shape product exceeds limit on '{t_name}'"
+                                        )
+                                        shape_overflow = True
+                                        break
+                                if not shape_overflow:
+                                    expected_bytes = elem_count * _SAFETENSORS_DTYPE_BYTES[dtype]
                                     if (end_off - start_off) != expected_bytes:
                                         issues.append(
                                             f"Safetensors byte length mismatch on '{t_name}' (expected {expected_bytes}, got {end_off - start_off})"
@@ -381,6 +492,10 @@ class ArtifactFormatScanner:
                         for start_off, end_off, t_name in intervals:
                             if start_off < prev_end:
                                 issues.append(f"Overlapping Safetensors data_offsets on '{t_name}'")
+                            elif start_off > prev_end:
+                                issues.append(
+                                    f"Gap in Safetensors data_offsets before '{t_name}' ({start_off - prev_end} bytes)"
+                                )
                             prev_end = max(prev_end, end_off)
                         if intervals and prev_end < payload_len:
                             issues.append(

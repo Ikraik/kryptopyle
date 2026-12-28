@@ -19,6 +19,11 @@ services:
     environment:
       - CERBERUS_PROFILE=${CERBERUS_PROFILE:-homelab_base}
       - CERBERUS_ALLOW_HEAVY_EDGE=${CERBERUS_ALLOW_HEAVY_EDGE:-0}
+      - CERBERUS_AUDIT_LOG_PATH=${CERBERUS_AUDIT_LOG_PATH:-/var/log/kryptopyle/kryptopyle_audit.jsonl}
+      - CERBERUS_AUDIT_HASH_SALT=${CERBERUS_AUDIT_HASH_SALT:-}
+      - CERBERUS_AUDIT_HMAC_KEY=${CERBERUS_AUDIT_HMAC_KEY:-}
+    volumes:
+      - audit_logs:/var/log/kryptopyle
     healthcheck:
       test: ["CMD", "python", "-c", "import urllib.request; urllib.request.urlopen('http://127.0.0.1:8001/healthz', timeout=2)"]
       interval: 15s
@@ -40,6 +45,11 @@ services:
       - CERBERUS_REQUIRE_PINNED_FP=${CERBERUS_REQUIRE_PINNED_FP:-1}
       - TRUSTED_FP_NET_TRIAGE=${TRUSTED_FP_NET_TRIAGE:-}
       - TRUSTED_FP_HR_COMPLIANCE=${TRUSTED_FP_HR_COMPLIANCE:-}
+      - CERBERUS_AUDIT_LOG_PATH=${CERBERUS_AUDIT_LOG_PATH:-/var/log/kryptopyle/kryptopyle_audit.jsonl}
+      - CERBERUS_AUDIT_HASH_SALT=${CERBERUS_AUDIT_HASH_SALT:-}
+      - CERBERUS_AUDIT_HMAC_KEY=${CERBERUS_AUDIT_HMAC_KEY:-}
+    volumes:
+      - audit_logs:/var/log/kryptopyle
     ports:
       - "127.0.0.1:8000:8000"
     healthcheck:
@@ -75,6 +85,11 @@ services:
       dockerfile: services/artifact_scanner/Dockerfile
     environment:
       - CERBERUS_PROFILE=${CERBERUS_PROFILE:-homelab_base}
+      - CERBERUS_AUDIT_LOG_PATH=${CERBERUS_AUDIT_LOG_PATH:-/var/log/kryptopyle/kryptopyle_audit.jsonl}
+      - CERBERUS_AUDIT_HASH_SALT=${CERBERUS_AUDIT_HASH_SALT:-}
+      - CERBERUS_AUDIT_HMAC_KEY=${CERBERUS_AUDIT_HMAC_KEY:-}
+    volumes:
+      - audit_logs:/var/log/kryptopyle
     healthcheck:
       test: ["CMD", "python", "-c", "import urllib.request; urllib.request.urlopen('http://127.0.0.1:8002/healthz', timeout=2)"]
       interval: 15s
@@ -91,6 +106,11 @@ services:
       dockerfile: services/egress_filter/Dockerfile
     environment:
       - CERBERUS_PROFILE=${CERBERUS_PROFILE:-homelab_base}
+      - CERBERUS_AUDIT_LOG_PATH=${CERBERUS_AUDIT_LOG_PATH:-/var/log/kryptopyle/kryptopyle_audit.jsonl}
+      - CERBERUS_AUDIT_HASH_SALT=${CERBERUS_AUDIT_HASH_SALT:-}
+      - CERBERUS_AUDIT_HMAC_KEY=${CERBERUS_AUDIT_HMAC_KEY:-}
+    volumes:
+      - audit_logs:/var/log/kryptopyle
     healthcheck:
       test: ["CMD", "python", "-c", "import urllib.request; urllib.request.urlopen('http://127.0.0.1:8003/healthz', timeout=2)"]
       interval: 15s
@@ -107,6 +127,11 @@ services:
       dockerfile: services/rag_guard/Dockerfile
     environment:
       - CERBERUS_PROFILE=${CERBERUS_PROFILE:-homelab_base}
+      - CERBERUS_AUDIT_LOG_PATH=${CERBERUS_AUDIT_LOG_PATH:-/var/log/kryptopyle/kryptopyle_audit.jsonl}
+      - CERBERUS_AUDIT_HASH_SALT=${CERBERUS_AUDIT_HASH_SALT:-}
+      - CERBERUS_AUDIT_HMAC_KEY=${CERBERUS_AUDIT_HMAC_KEY:-}
+    volumes:
+      - audit_logs:/var/log/kryptopyle
     healthcheck:
       test: ["CMD", "python", "-c", "import urllib.request; urllib.request.urlopen('http://127.0.0.1:8004/healthz', timeout=2)"]
       interval: 15s
@@ -123,6 +148,11 @@ services:
       dockerfile: services/rate_budget/Dockerfile
     environment:
       - CERBERUS_PROFILE=${CERBERUS_PROFILE:-homelab_base}
+      - CERBERUS_AUDIT_LOG_PATH=${CERBERUS_AUDIT_LOG_PATH:-/var/log/kryptopyle/kryptopyle_audit.jsonl}
+      - CERBERUS_AUDIT_HASH_SALT=${CERBERUS_AUDIT_HASH_SALT:-}
+      - CERBERUS_AUDIT_HMAC_KEY=${CERBERUS_AUDIT_HMAC_KEY:-}
+    volumes:
+      - audit_logs:/var/log/kryptopyle
     healthcheck:
       test: ["CMD", "python", "-c", "import urllib.request; urllib.request.urlopen('http://127.0.0.1:8005/healthz', timeout=2)"]
       interval: 15s
@@ -139,8 +169,13 @@ services:
       dockerfile: services/audit_logger/Dockerfile
     environment:
       - CERBERUS_PROFILE=${CERBERUS_PROFILE:-homelab_base}
-      - CERBERUS_AUDIT_LOG_PATH=${CERBERUS_AUDIT_LOG_PATH:-/tmp/kryptopyle_audit.jsonl}
+      - CERBERUS_AUDIT_LOG_PATH=${CERBERUS_AUDIT_LOG_PATH:-/var/log/kryptopyle/kryptopyle_audit.jsonl}
+      - CERBERUS_AUDIT_HASH_SALT=${CERBERUS_AUDIT_HASH_SALT:-}
+      - CERBERUS_AUDIT_HMAC_KEY=${CERBERUS_AUDIT_HMAC_KEY:-}
       - CERBERUS_AUDIT_TRIAGE_TOKEN=${CERBERUS_AUDIT_TRIAGE_TOKEN:-}
+      - CERBERUS_AUDIT_READ_TOKEN=${CERBERUS_AUDIT_READ_TOKEN:-}
+    volumes:
+      - audit_logs:/var/log/kryptopyle
     healthcheck:
       test: ["CMD", "python", "-c", "import urllib.request; urllib.request.urlopen('http://127.0.0.1:8006/healthz', timeout=2)"]
       interval: 15s
@@ -148,6 +183,9 @@ services:
       retries: 3
     networks:
       - cerberus_internal
+
+volumes:
+  audit_logs:
 
 networks:
   broker_ingress:

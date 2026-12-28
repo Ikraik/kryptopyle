@@ -4,9 +4,10 @@ from __future__ import annotations
 
 import threading
 import time
+import unicodedata
 from collections import OrderedDict, deque
 from dataclasses import dataclass
-from typing import Deque, Dict, Tuple
+from typing import Deque, Dict, Optional, Tuple
 
 
 @dataclass(frozen=True)
@@ -39,6 +40,8 @@ class SlidingWindowRateBudget:
         max_tokens_per_window: int = 12000,
         hard_max_tokens_per_call: int = 512,
         max_principals: int = 4096,
+        global_max_requests_per_window: Optional[int] = None,
+        global_max_tokens_per_window: Optional[int] = None,
     ) -> None:
         if window_seconds <= 0 or max_requests_per_window <= 0 or max_tokens_per_window <= 0:
             raise ValueError("Window and budget limits must be positive integers")
@@ -49,7 +52,18 @@ class SlidingWindowRateBudget:
         self.max_tokens_per_window = int(max_tokens_per_window)
         self.hard_max_tokens_per_call = int(hard_max_tokens_per_call)
         self.max_principals = int(max_principals)
+        self.global_max_requests_per_window = (
+            max(1, int(global_max_requests_per_window))
+            if global_max_requests_per_window is not None
+            else max(self.max_requests_per_window * 20, 500)
+        )
+        self.global_max_tokens_per_window = (
+            max(1, int(global_max_tokens_per_window))
+            if global_max_tokens_per_window is not None
+            else max(self.max_tokens_per_window * 20, 200_000)
+        )
         self._events: OrderedDict[str, Deque[Tuple[float, int]]] = OrderedDict()
+        self._global_events: Deque[Tuple[float, int]] = deque()
         self._lock = threading.RLock()
 
     @staticmethod
@@ -58,7 +72,10 @@ class SlidingWindowRateBudget:
             return 1
         utf8_bytes = len(text.encode("utf-8"))
         words = len(text.split())
-        return max(1, (utf8_bytes + 2) // 3, words)
+        digit_or_sym = sum(
+            1 for ch in text if ch.isdigit() or (not ch.isalpha() and not ch.isspace())
+        )
+        return max(1, (utf8_bytes + 2) // 3, words, digit_or_sym)
 
     def _prune_stale_principals(self, cutoff: float) -> None:
         empty_keys = []
@@ -80,11 +97,50 @@ class SlidingWindowRateBudget:
             raise ValueError("principal_id must be a non-empty string")
         if isinstance(requested_max_tokens, bool) or int(requested_max_tokens) <= 0:
             raise ValueError("requested_max_tokens must be a positive integer")
-        pid = principal_id.strip()[:128]
+        norm_pid = unicodedata.normalize("NFKC", principal_id).casefold()
+        pid = "".join(
+            ch for ch in norm_pid if unicodedata.category(ch) not in {"Cf", "Cc", "Cs"}
+        ).strip()[:128]
+        if not pid:
+            raise ValueError("principal_id must be a non-empty string")
 
         with self._lock:
             now = time.monotonic()
             cutoff = now - self.window_seconds
+            while self._global_events and self._global_events[0][0] <= cutoff:
+                self._global_events.popleft()
+
+            capped_completion = min(
+                int(requested_max_tokens), self.hard_max_tokens_per_call
+            )
+            est_cost = self.estimate_tokens(prompt_text) + capped_completion
+            global_reqs = len(self._global_events)
+            global_tokens = sum(tok for _, tok in self._global_events)
+            if global_reqs >= self.global_max_requests_per_window:
+                return BudgetDecision(
+                    allowed=False,
+                    owasp_llm_id="LLM10:2025",
+                    reason=(
+                        f"Global Sybil request limit exceeded "
+                        f"({global_reqs}/{self.global_max_requests_per_window} requests in {self.window_seconds}s)"
+                    ),
+                    effective_max_tokens=0,
+                    window_tokens_used=global_tokens,
+                    window_requests_used=global_reqs,
+                )
+            if global_tokens + est_cost > self.global_max_tokens_per_window:
+                return BudgetDecision(
+                    allowed=False,
+                    owasp_llm_id="LLM10:2025",
+                    reason=(
+                        f"Global Sybil token limit exceeded "
+                        f"({global_tokens + est_cost}/{self.global_max_tokens_per_window} tokens in {self.window_seconds}s)"
+                    ),
+                    effective_max_tokens=0,
+                    window_tokens_used=global_tokens,
+                    window_requests_used=global_reqs,
+                )
+
             history = self._events.get(pid)
             if history is not None:
                 while history and history[0][0] <= cutoff:
@@ -95,10 +151,6 @@ class SlidingWindowRateBudget:
                 else:
                     self._events.move_to_end(pid)
 
-            capped_completion = min(
-                int(requested_max_tokens), self.hard_max_tokens_per_call
-            )
-            est_cost = self.estimate_tokens(prompt_text) + capped_completion
             used_reqs = len(history) if history is not None else 0
             used_tokens = sum(tok for _, tok in history) if history is not None else 0
 
@@ -131,12 +183,20 @@ class SlidingWindowRateBudget:
             if history is None:
                 if len(self._events) >= self.max_principals:
                     self._prune_stale_principals(cutoff)
-                while len(self._events) >= self.max_principals:
-                    self._events.popitem(last=False)
+                if len(self._events) >= self.max_principals:
+                    return BudgetDecision(
+                        allowed=False,
+                        owasp_llm_id="LLM10:2025",
+                        reason="Rate budget principal capacity exhausted; failing closed",
+                        effective_max_tokens=0,
+                        window_tokens_used=global_tokens,
+                        window_requests_used=global_reqs,
+                    )
                 history = deque()
                 self._events[pid] = history
 
             history.append((now, est_cost))
+            self._global_events.append((now, est_cost))
             return BudgetDecision(
                 allowed=True,
                 owasp_llm_id="NONE",

@@ -5,14 +5,14 @@ ENV PYTHONDONTWRITEBYTECODE=1 \
 
 WORKDIR /app
 
-RUN adduser --disabled-password --gecos "" --uid 10001 appuser
+RUN adduser --disabled-password --gecos "" --uid 10001 appuser && mkdir -p /var/log/kryptopyle && chown appuser:appuser /var/log/kryptopyle
 
 COPY requirements.txt .
 RUN pip install --no-cache-dir -r requirements.txt
 
-COPY --chown=appuser:appuser cerberus ./cerberus
-COPY --chown=appuser:appuser services ./services
-COPY --chown=appuser:appuser cerberus_core.py broker_api.py ./
+COPY cerberus ./cerberus
+COPY services ./services
+COPY cerberus_core.py broker_api.py ./
 
 USER appuser
 

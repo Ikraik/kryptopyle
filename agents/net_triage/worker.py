@@ -5,7 +5,8 @@ from __future__ import annotations
 import pathlib
 import sys
 
-_REPO_ROOT = str(pathlib.Path(__file__).resolve().parents[2])
+_PARENTS = pathlib.Path(__file__).resolve().parents
+_REPO_ROOT = str(_PARENTS[2] if len(_PARENTS) > 2 else _PARENTS[-1])
 if _REPO_ROOT not in sys.path:
     sys.path.insert(0, _REPO_ROOT)
 

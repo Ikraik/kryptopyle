@@ -24,11 +24,17 @@ _INVISIBLE_CF_MAP = str.maketrans(
         "\u0430": "a",
         "\u0435": "e",
         "\u0456": "i",
+        "\u0455": "s",
+        "\u0458": "j",
         "\u043e": "o",
         "\u0440": "p",
         "\u0441": "c",
         "\u0443": "y",
         "\u0445": "x",
+        "\u04cf": "l",
+        "\u0405": "S",
+        "\u0406": "I",
+        "\u0408": "J",
         "\u0410": "A",
         "\u0412": "B",
         "\u0415": "E",
@@ -40,6 +46,20 @@ _INVISIBLE_CF_MAP = str.maketrans(
         "\u0421": "C",
         "\u0422": "T",
         "\u0425": "X",
+        "\u0391": "A",
+        "\u0392": "B",
+        "\u0395": "E",
+        "\u0396": "Z",
+        "\u0397": "H",
+        "\u0399": "I",
+        "\u039a": "K",
+        "\u039c": "M",
+        "\u039d": "N",
+        "\u039f": "O",
+        "\u03a1": "P",
+        "\u03a4": "T",
+        "\u03a5": "Y",
+        "\u03a7": "X",
         "\u03b1": "a",
         "\u03bf": "o",
         "\u03b5": "e",
@@ -48,21 +68,21 @@ _INVISIBLE_CF_MAP = str.maketrans(
 
 # Version/build prefixes that exclude a BARE dotted-quad (never IP:port) from being masked as IPv4.
 _VERSION_PREFIX_RE = re.compile(
-    r"(?:^|[\s(\[{,:;=])(?:v|ver|version|build|rel|release|rev|sdk|app)\.?\s*[:=]?\s*$",
+    r"(?:^|[\s(\[{,:;=])(?:(?:ver|version|build|rel|release|rev)\.?\s+|v\.?\s*)$",
     re.IGNORECASE,
 )
 
 # Master pattern for candidate PII/secret tokens (uses possessive/bounded EMAIL to prevent ReDoS).
 _MASTER_PII_RE = re.compile(
     r"(?P<JWT>(?<![A-Za-z0-9_-])eyJ[A-Za-z0-9_-]{8,}\.eyJ[A-Za-z0-9_-]{8,}\.[A-Za-z0-9_-]{8,}(?![A-Za-z0-9_-]))"
-    r"|(?P<APIKEY>(?<![A-Za-z0-9])(?:sk-(?:proj-|ant-[A-Za-z0-9_-]+-)?[A-Za-z0-9_-]{16,}|sk_(?:live|test)_[A-Za-z0-9]{16,}|gh[pousr]_[A-Za-z0-9]{20,}|github_pat_[A-Za-z0-9_]{20,}|(?:AKIA|ASIA)[0-9A-Z]{16})(?![A-Za-z0-9]))"
+    r"|(?P<APIKEY>-----BEGIN [A-Z0-9 ]*PRIVATE KEY(?: BLOCK)?-----(?:[\r\n]+[^\r\n]{1,128}){0,128}?[\r\n]+-----END [A-Z0-9 ]*PRIVATE KEY(?: BLOCK)?-----|-----BEGIN [A-Z0-9 ]*PRIVATE KEY(?: BLOCK)?-----(?:[\r\n]+[A-Za-z0-9+/=]{16,128}){0,64}|(?<![A-Za-z0-9])(?:sk-(?:proj-|ant-[A-Za-z0-9_-]+-)?[A-Za-z0-9_-]{16,}|sk_(?:live|test)_[A-Za-z0-9]{16,}|gh[pousr]_[A-Za-z0-9]{20,}|github_pat_[A-Za-z0-9_]{20,}|(?:AKIA|ASIA)[0-9A-Z]{16}|AIza[0-9A-Za-z_-]{20,}|xox[baprs]-[A-Za-z0-9-]{16,})(?![A-Za-z0-9]))"
     r"|(?P<EMAIL>(?<![A-Za-z0-9._%+-])[A-Za-z0-9._%+-]{1,64}+@[A-Za-z0-9](?:[A-Za-z0-9-]{0,61}[A-Za-z0-9])?(?:\.[A-Za-z0-9](?:[A-Za-z0-9-]{0,61}[A-Za-z0-9])?)++(?![A-Za-z0-9-]))"
     r"|(?P<SSN>(?<![A-Za-z0-9])\d{3}-\d{2}-\d{4}(?![A-Za-z0-9]))"
     r"|(?P<CC>(?<![A-Za-z0-9])\d(?:[ -]?\d){12,18}(?![A-Za-z0-9]))"
-    r"|(?P<PHONE>(?<![A-Za-z0-9])(?:\+[1-9]\d{6,14}|(?:\+?1[-. \t]?)?(?:\(\d{3}\)|\d{3})[-. \t]?\d{3}[-. \t]\d{4})(?![A-Za-z0-9]))"
-    r"|(?P<IPV6_BRACKET>\[[0-9a-fA-F:]{2,39}\](?::\d{1,5}(?!\d))?)"
+    r"|(?P<PHONE>(?<![A-Za-z0-9])(?:\+[1-9]\d{6,14}|\+[1-9]\d{0,2}(?:[-. \t]\d{2,4}){2,4}|(?:\+?1[-. \t]?)?(?:\(\d{3}\)|\d{3})[-. \t]?\d{3}[-. \t]\d{4})(?![A-Za-z0-9]))"
+    r"|(?P<IPV6_BRACKET>\[[0-9a-fA-F:.]{2,45}(?:%[0-9a-zA-Z._-]+)?\](?::\d{1,5}(?!\d))?)"
+    r"|(?P<IPV6>(?<![A-Za-z0-9])(?<!::)(?:fe80:(?::[0-9a-fA-F]{0,4}){0,4}%[0-9a-zA-Z._-]+|(?:(?:[0-9a-fA-F]{1,4}:){6}|::(?:[fF]{4}:)?|(?:[0-9a-fA-F]{1,4}:){1,4}:[fF]{4}:)\d{1,3}(?:\.\d{1,3}){3}|(?:[0-9a-fA-F]{1,4}:){7}[0-9a-fA-F]{1,4}|(?:[0-9a-fA-F]{1,4}:){1,7}:|(?:[0-9a-fA-F]{1,4}:){1,6}:[0-9a-fA-F]{1,4}|(?:[0-9a-fA-F]{1,4}:){1,5}(?::[0-9a-fA-F]{1,4}){1,2}|(?:[0-9a-fA-F]{1,4}:){1,4}(?::[0-9a-fA-F]{1,4}){1,3}|(?:[0-9a-fA-F]{1,4}:){1,3}(?::[0-9a-fA-F]{1,4}){1,4}|(?:[0-9a-fA-F]{1,4}:){1,2}(?::[0-9a-fA-F]{1,4}){1,5}|[0-9a-fA-F]{1,4}:(?:(?::[0-9a-fA-F]{1,4}){1,6})|:(?:(?::[0-9a-fA-F]{1,4}){1,7}|:))(?![A-Za-z0-9:]))"
     r"|(?P<IP_PORT>(?<![\d.])\d{1,3}(?:\.\d{1,3}){3}(?::\d{1,5}(?!\d)|(?!(?:\.\d)|\d)))"
-    r"|(?P<IPV6>(?<![A-Za-z0-9:])(?:(?:[0-9a-fA-F]{1,4}:){7}[0-9a-fA-F]{1,4}|(?:[0-9a-fA-F]{1,4}:){1,7}:|(?:[0-9a-fA-F]{1,4}:){1,6}:[0-9a-fA-F]{1,4}|(?:[0-9a-fA-F]{1,4}:){1,5}(?::[0-9a-fA-F]{1,4}){1,2}|(?:[0-9a-fA-F]{1,4}:){1,4}(?::[0-9a-fA-F]{1,4}){1,3}|(?:[0-9a-fA-F]{1,4}:){1,3}(?::[0-9a-fA-F]{1,4}){1,4}|(?:[0-9a-fA-F]{1,4}:){1,2}(?::[0-9a-fA-F]{1,4}){1,5}|[0-9a-fA-F]{1,4}:(?:(?::[0-9a-fA-F]{1,4}){1,6})|:(?:(?::[0-9a-fA-F]{1,4}){1,7}|:)|fe80:(?::[0-9a-fA-F]{0,4}){0,4}%[0-9a-zA-Z]+)(?![A-Za-z0-9:]))"
 )
 
 
@@ -81,13 +101,22 @@ class SanitizeResult:
     spans: Tuple[Tuple[int, int, str], ...] = ()
 
 
+_CANARY_FILLERS = frozenset({"\u034f", "\u180e", "\u2800", "\u3164"})
+
+
 def _normalize_for_canary(text: str) -> str:
-    nfkc = unicodedata.normalize("NFKC", text)
+    nfkd = unicodedata.normalize("NFKD", text)
     stripped = "".join(
-        ch for ch in nfkc if unicodedata.category(ch) != "Cf" and not (0xE0000 <= ord(ch) <= 0xE007F)
+        ch
+        for ch in nfkd
+        if unicodedata.category(ch) not in {"Cf", "Cc", "Mn", "Me", "Mc"}
+        and ch not in _CANARY_FILLERS
+        and not (0xE0000 <= ord(ch) <= 0xE007F)
+        and not (0xFE00 <= ord(ch) <= 0xFE0F)
+        and not (0xE0100 <= ord(ch) <= 0xE01EF)
     )
     folded = stripped.translate(_INVISIBLE_CF_MAP).casefold()
-    return re.sub(r"[\s_-]+", "_", folded)
+    return re.sub(r"[^a-z0-9]+", "_", folded)
 
 
 def _is_valid_ipv4(ip_str: str) -> bool:
@@ -142,9 +171,13 @@ def check_canary_traps(
         if trap in text:
             return trap
     norm_text = _normalize_for_canary(text)
+    compact_text = re.sub(r"[^a-z0-9]+", "", norm_text)
     for trap in traps:
         norm_trap = _normalize_for_canary(trap).strip("_")
         if norm_trap and norm_trap in norm_text:
+            return trap
+        compact_trap = re.sub(r"[^a-z0-9]+", "", norm_trap)
+        if compact_trap and compact_trap in compact_text:
             return trap
     return None
 
@@ -243,6 +276,9 @@ def sanitize_single_pass(
                 kind = "IP"
 
         elif kind == "IPV6":
+            if start > 0 and text[start - 1] == ":" and raw_val.startswith(":"):
+                pos = start + 1
+                continue
             if not _is_valid_ipv6(raw_val):
                 pos = start + 1
                 continue
@@ -259,9 +295,6 @@ def sanitize_single_pass(
                     # Never suppress a real validated IP:PORT behind a version/app prefix
                     kind = "IP_PORT"
                 else:
-                    if _has_version_prefix(text, start):
-                        pos = start + len(ip_part)
-                        continue
                     end = start + len(ip_part)
                     raw_val = ip_part
                     kind = "IP"

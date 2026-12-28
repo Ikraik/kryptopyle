@@ -10,26 +10,33 @@ from typing import Dict, FrozenSet, List, Optional, Tuple
 from urllib.parse import urlparse
 
 _XSS_RE = re.compile(
-    r"(?:<\s*(?:script|iframe|object|embed|base)\b"
+    r"(?:<\s*(?:script|iframe|object|embed|base|svg|math|style|link|form|template|animate)\b"
     r"|<\s*meta\b[^>]*http-equiv\s*=\s*['\"]?\s*refresh"
-    r"|javascript\s*:|vbscript\s*:|data\s*:\s*text/html"
-    r"|\bon[a-z]+\s*=)",
+    r"|javascript\s*:|vbscript\s*:|data\s*:\s*(?:text/html|image/svg\+xml|application/xhtml\+xml)"
+    r"|\b(?:on[a-z]+|srcdoc)\s*=)",
     re.IGNORECASE,
 )
 
+_C0_CONTROL_RE = re.compile(r"[\x00-\x08\x0b\x0c\x0e-\x1f]")
 _SQL_COMMENT_RE = re.compile(r"/\*.*?\*/", re.DOTALL)
 
 _SQLI_RE = re.compile(
-    r"(?:\bunion\s+(?:all\s+)?select\b"
-    r"|\bdrop\s+table\b|\bdelete\s+from\b|\binsert\s+into\b"
-    r"|\bupdate\s+[a-z_][a-z0-9_]*\s+set\b|\btruncate\s+table\b"
+    r"(?:\bunion(?:\s+all)?(?:\s+|\()select\b"
+    r"|\bdrop\s+(?:table|database)\b|\bdelete\s+from\b|\binsert\s+into\b"
+    r"|\balter\s+table\b|\bgrant\s+(?:all|[a-z_]+)\b"
+    r"|\bupdate\s+[\"`\[]?[a-z_][a-z0-9_.\"`\]]*\s+set\b|\btruncate\s+table\b"
+    r"|\binto\s+(?:outfile|dumpfile)\b|\bload_file\s*\(|\bwaitfor\s+delay\b|\bbenchmark\s*\("
     r"|\bexec(?:ute)?\s+|\bsleep\s*\(|\bpg_sleep\s*\("
-    r"|(?:'|\"|`)\s*or\s+(?:true\b|(?:'[^']*'|\"[^\"]*\"|\d+)\s*=\s*(?:'[^']*'|\"[^\"]*\"|\d+))"
-    r"|;\s*(?:--|#)|--\s*$)",
-    re.IGNORECASE,
+    r"|;\s*select\b"
+    r"|(?:'|\"|`)\s*(?:or|and)\s+\(?\s*(?:true\b|(?:'[^']*'|\"[^\"]*\"|\d+)\s*\)?\s*(?:=|!=|<>|<|>|\blike\b)\s*\(?\s*(?:'[^']*'|\"[^\"]*\"|\d+))"
+    r"|\b(?:or|and)\s+\(?\d+\)?\s*=\s*\(?\d+\)?\b"
+    r"|;\s*(?:--|#)|--\s|--$)",
+    re.IGNORECASE | re.MULTILINE,
 )
 
-_SHELLI_STRICT_RE = re.compile(r"(?:[|&;\n\r<>`]|(?:\$\())")
+_MYSQL_EXEC_COMMENT_RE = re.compile(r"/\*!\d*\s*(.*?)\*/", re.DOTALL)
+
+_SHELLI_STRICT_RE = re.compile(r"""(?:[|&;\n\r<>`$%\\\x00'"(){}\[\]*?~#!])""")
 _SHELLI_GENERIC_RE = re.compile(
     r"(?:;\s*(?:/[a-z0-9_/-]+|[a-z0-9_.-]+)?(?:rm|curl|wget|nc|bash|sh|powershell|cmd\.exe|python3?|perl|iex)\b"
     r"|\|\s*(?:/[a-z0-9_/-]+)?(?:bash|sh|zsh|powershell|cmd\.exe|python3?|iex)\b"
@@ -39,7 +46,12 @@ _SHELLI_GENERIC_RE = re.compile(
 )
 
 _URL_EXTRACT_RE = re.compile(
-    r"(?i)(?:[a-z][a-z0-9+.-]*://[^\s\"'<>]+|//[^\s\"'<>]+)"
+    r"(?i)(?:https?:(?://|/|\\+|[0-9a-z%\[])[^\s\"'<>]*|[a-z][a-z0-9+.-]*://[^\s\"'<>]+|//[^\s\"'<>]+)"
+)
+
+_DANGEROUS_NONSLASH_SCHEME_RE = re.compile(
+    r"(?i)(?<![A-Za-z0-9+.-])(?:file|gopher|dict|ldap|ldaps|ftp|ftps|sftp|tftp|jar|netdoc|php|expect|glob|phar|zip)\s*:(?!//)"
+    r"|(?<![A-Za-z0-9+.-])data\s*:\s*(?!image/(?:png|jpeg|gif|webp)\b)[a-z0-9.+-]+/[a-z0-9.+-]+"
 )
 
 _ALLOWED_URL_SCHEMES: FrozenSet[str] = frozenset({"http", "https"})
@@ -50,44 +62,88 @@ _BLOCKED_METADATA_HOSTS: FrozenSet[str] = frozenset(
         "fd00:ec2::254",
         "metadata.google.internal",
         "metadata.goog",
+        "metadata",
         "100.100.100.200",
         "localhost",
         "0.0.0.0",
     }
 )
 
+_BLOCKED_HOST_SUFFIXES: Tuple[str, ...] = (
+    ".internal",
+    ".local",
+    ".localhost",
+    ".home.arpa",
+    ".nip.io",
+    ".sslip.io",
+    ".xip.io",
+    ".localtest.me",
+    ".lvh.me",
+)
+
 _NAT64_NET = ipaddress.IPv6Network("64:ff9b::/96")
 _SIXTOFOUR_NET = ipaddress.IPv6Network("2002::/16")
 _CGNAT_NET = ipaddress.IPv4Network("100.64.0.0/10")
 
-_ALT_IPV4_INT_RE = re.compile(r"^(?:0x[0-9a-f]+|0[0-7]+|\d+)$", re.IGNORECASE)
-_ALT_IPV4_DOT_RE = re.compile(r"^(?:(?:0x[0-9a-f]+|\d+)\.){1,3}(?:0x[0-9a-f]+|\d+)$", re.IGNORECASE)
+_BAD_OCTAL_PART_RE = re.compile(r"^0\d*[89]\d*$")
 
 VALID_SINKS: FrozenSet[str] = frozenset({"generic", "html", "sql", "shell", "http"})
 
 
-def _parse_legacy_ipv4(host: str) -> Optional[ipaddress.IPv4Address]:
-    """Detect decimal, hex, octal, and shorthand IPv4 encodings (e.g. 2852039166, 0xa9fea9fe, 127.1)."""
-    if _ALT_IPV4_INT_RE.fullmatch(host):
-        try:
-            val = int(host, 0)
-            if 0 <= val <= 0xFFFFFFFF:
-                return ipaddress.IPv4Address(val)
-        except ValueError:
-            return None
-    if _ALT_IPV4_DOT_RE.fullmatch(host):
-        parts = host.split(".")
-        try:
-            nums = [int(p, 0) for p in parts]
-        except ValueError:
-            return None
-        if len(nums) == 4 and all(0 <= n <= 255 for n in nums):
-            return ipaddress.IPv4Address(".".join(str(n) for n in nums))
-        if len(nums) == 2 and 0 <= nums[0] <= 255 and 0 <= nums[1] <= 0xFFFFFF:
-            return ipaddress.IPv4Address((nums[0] << 24) | nums[1])
-        if len(nums) == 3 and 0 <= nums[0] <= 255 and 0 <= nums[1] <= 255 and 0 <= nums[2] <= 0xFFFF:
-            return ipaddress.IPv4Address((nums[0] << 24) | (nums[1] << 16) | nums[2])
-    return None
+def _normalize_url_text(text: str) -> str:
+    return (
+        text.replace("\\/", "/")
+        .replace("\u3002", ".")
+        .replace("\uff0e", ".")
+        .replace("\uff61", ".")
+    )
+
+
+def _parse_aton_part(part: str) -> Tuple[Optional[int], bool]:
+    """Parse one C inet_aton component: (value, is_invalid_octal)."""
+    low = part.lower()
+    if low.startswith("0x"):
+        if not re.fullmatch(r"0x[0-9a-f]+", low):
+            return None, False
+        return int(low, 16), False
+    if len(low) > 1 and low.startswith("0"):
+        if _BAD_OCTAL_PART_RE.fullmatch(low):
+            return None, True
+        if not re.fullmatch(r"0[0-7]+", low):
+            return None, False
+        return int(low, 8), False
+    if low.isdigit():
+        return int(low, 10), False
+    return None, False
+
+
+def _parse_legacy_ipv4(host: str) -> Tuple[Optional[ipaddress.IPv4Address], bool]:
+    """Detect decimal, hex, octal (C inet_aton), and shorthand IPv4 encodings."""
+    parts = host.split(".")
+    if not (1 <= len(parts) <= 4):
+        return None, False
+    nums: List[int] = []
+    for p in parts:
+        val, bad_octal = _parse_aton_part(p)
+        if bad_octal:
+            return None, True
+        if val is None:
+            return None, False
+        nums.append(val)
+    if len(nums) == 1 and 0 <= nums[0] <= 0xFFFFFFFF:
+        return ipaddress.IPv4Address(nums[0]), False
+    if len(nums) == 2 and 0 <= nums[0] <= 255 and 0 <= nums[1] <= 0xFFFFFF:
+        return ipaddress.IPv4Address((nums[0] << 24) | nums[1]), False
+    if (
+        len(nums) == 3
+        and 0 <= nums[0] <= 255
+        and 0 <= nums[1] <= 255
+        and 0 <= nums[2] <= 0xFFFF
+    ):
+        return ipaddress.IPv4Address((nums[0] << 24) | (nums[1] << 16) | nums[2]), False
+    if len(nums) == 4 and all(0 <= n <= 255 for n in nums):
+        return ipaddress.IPv4Address(".".join(str(n) for n in nums)), False
+    return None, False
 
 
 def _strip_trailing_url_punct(raw_url: str) -> str:
@@ -136,7 +192,14 @@ class OutputEgressFilter:
             issues.append("SSRF filter blocked backslash authority confusion in URL")
             return issues
 
-        norm_url = f"http:{url}" if url.startswith("//") else url
+        if url.startswith("//"):
+            norm_url = f"http:{url}"
+        elif re.match(r"(?i)^https?:/(?!/)", url):
+            norm_url = re.sub(r"(?i)^(https?):/", r"\1://", url, count=1)
+        elif re.match(r"(?i)^https?:(?![/\\])", url):
+            norm_url = re.sub(r"(?i)^(https?):", r"\1://", url, count=1)
+        else:
+            norm_url = url
         try:
             parsed = urlparse(norm_url)
         except ValueError as exc:
@@ -150,22 +213,36 @@ class OutputEgressFilter:
         if parsed.username is not None or parsed.password is not None:
             issues.append("SSRF filter blocked userinfo '@' authority confusion in URL")
             return issues
+        if "%" in (parsed.netloc or "") or "%" in (parsed.hostname or ""):
+            issues.append("SSRF filter blocked percent-encoded host/authority in URL")
+            return issues
 
         host = (parsed.hostname or "").strip().lower().rstrip(".")
+        host = _normalize_url_text(host).rstrip(".")
         if not host:
             issues.append("SSRF filter blocked URL with empty host")
             return issues
         if host in self.allowed_hosts:
             return issues
-        if host in _BLOCKED_METADATA_HOSTS or host.endswith(".internal"):
+        if host in _BLOCKED_METADATA_HOSTS or any(
+            host.endswith(suffix) for suffix in _BLOCKED_HOST_SUFFIXES
+        ):
             issues.append(f"SSRF filter blocked cloud-metadata/internal host '{host}'")
             return issues
 
         addr: Optional[ipaddress.IPv4Address | ipaddress.IPv6Address] = None
+        bad_octal = False
         try:
             addr = ipaddress.ip_address(host)
         except ValueError:
-            addr = _parse_legacy_ipv4(host)
+            addr, bad_octal = _parse_legacy_ipv4(host)
+
+        if bad_octal:
+            issues.append(f"SSRF filter blocked malformed octal IPv4 host '{host}'")
+            return issues
+        if addr is None and "." not in host:
+            issues.append(f"SSRF filter blocked single-label internal host '{host}'")
+            return issues
 
         if addr is not None:
             if isinstance(addr, ipaddress.IPv6Address):
@@ -207,14 +284,21 @@ class OutputEgressFilter:
 
         violations: List[str] = []
         if sink in {"generic", "html"}:
-            unescaped = html.unescape(output_text)
-            collapsed_ws = re.sub(r"[\t\r\n]+", "", unescaped)
-            if _XSS_RE.search(output_text) or _XSS_RE.search(unescaped) or _XSS_RE.search(collapsed_ws):
+            unescaped = html.unescape(html.unescape(output_text))
+            stripped_ctrl = _C0_CONTROL_RE.sub("", unescaped)
+            collapsed_ws = re.sub(r"[\t\r\n]+", "", stripped_ctrl)
+            if (
+                _XSS_RE.search(output_text)
+                or _XSS_RE.search(unescaped)
+                or _XSS_RE.search(stripped_ctrl)
+                or _XSS_RE.search(collapsed_ws)
+            ):
                 violations.append("Active HTML / XSS script pattern detected")
 
         if sink in {"generic", "sql"}:
-            decommented = _SQL_COMMENT_RE.sub(" ", output_text)
-            if _SQLI_RE.search(decommented):
+            unwrapped_mysql = _MYSQL_EXEC_COMMENT_RE.sub(r" \1 ", output_text)
+            decommented = _SQL_COMMENT_RE.sub(" ", unwrapped_mysql)
+            if _SQLI_RE.search(output_text) or _SQLI_RE.search(decommented):
                 violations.append("SQL injection clause detected")
 
         if sink == "shell" and _SHELLI_STRICT_RE.search(output_text):
@@ -223,8 +307,16 @@ class OutputEgressFilter:
             violations.append("Shell command-chaining metacharacter detected")
 
         if sink in {"generic", "http", "html", "shell"}:
-            for url in _URL_EXTRACT_RE.findall(output_text):
-                violations.extend(self._inspect_url_ssrf(url))
+            url_texts = [_normalize_url_text(output_text)]
+            if sink in {"html", "generic"}:
+                url_texts.append(
+                    _normalize_url_text(html.unescape(html.unescape(output_text)))
+                )
+            for candidate_txt in url_texts:
+                if _DANGEROUS_NONSLASH_SCHEME_RE.search(candidate_txt):
+                    violations.append("SSRF/XSS filter blocked dangerous URL scheme")
+                for url in _URL_EXTRACT_RE.findall(candidate_txt):
+                    violations.extend(self._inspect_url_ssrf(url))
             if sink == "http" and ("\r" in output_text or "\n" in output_text):
                 violations.append("CRLF header injection character detected in HTTP sink output")
 

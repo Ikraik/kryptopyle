@@ -3,6 +3,8 @@
 from __future__ import annotations
 
 import math
+import sys
+import threading
 import time
 from collections import Counter
 from typing import TYPE_CHECKING, Any, Dict, Iterable, List, Mapping, Optional, Sequence, Tuple, Union
@@ -12,6 +14,7 @@ from cerberus.egress_filter import OutputEgressFilter
 from cerberus.rag_guard import RagChunkGuard, RetrievalChunk
 from cerberus.rate_budget import SlidingWindowRateBudget
 from cerberus.sanitizer import sanitize_single_pass
+from cerberus.selector import select_runtime_profile
 
 if TYPE_CHECKING:
     from cerberus.audit_log import AuditLogStore
@@ -30,6 +33,10 @@ def _validate_service_url(name: str, url: str) -> str:
     parsed = urlparse(cleaned)
     if parsed.scheme not in {"http", "https"} or not parsed.netloc:
         raise ValueError(f"{name} must use http:// or https:// with a valid host")
+    if parsed.username is not None or parsed.password is not None:
+        raise ValueError(f"{name} must not contain userinfo credentials")
+    if parsed.query or parsed.fragment:
+        raise ValueError(f"{name} must not contain query strings or fragments")
     return cleaned
 
 
@@ -99,6 +106,7 @@ class KryptopyleGuardClient:
         rate_budget: Optional[SlidingWindowRateBudget] = None,
         egress_filter: Optional[OutputEgressFilter] = None,
         http_client: Optional[Any] = None,
+        max_payload_bytes: Optional[int] = None,
     ) -> None:
         if not isinstance(mode, str) or mode.strip().lower() not in _VALID_MODES:
             raise ValueError(f"mode must be one of {sorted(_VALID_MODES)}")
@@ -110,7 +118,19 @@ class KryptopyleGuardClient:
 
         self.mode = mode.strip().lower()
         self.timeout_seconds = timeout_val
-        self._audit_store = audit_store
+        self.max_payload_bytes = (
+            max(1024, int(max_payload_bytes))
+            if max_payload_bytes is not None
+            else select_runtime_profile().max_payload_bytes
+        )
+        if audit_store is not None:
+            self._audit_store = audit_store
+        else:
+            from cerberus.audit_log import get_audit_store_from_env
+
+            self._audit_store = get_audit_store_from_env()
+        self._audit_warn_lock = threading.Lock()
+        self._last_audit_warn = 0.0
 
         self.sanitizer_url = _validate_service_url("sanitizer_url", sanitizer_url)
         self.rag_guard_url = _validate_service_url("rag_guard_url", rag_guard_url)
@@ -170,24 +190,29 @@ class KryptopyleGuardClient:
     ) -> None:
         store = self._audit_store
         if store is None:
-            from cerberus.audit_log import get_audit_store_from_env
-
-            store = get_audit_store_from_env()
-        if store is None:
             return
-        store.record(
-            service=service,
-            action=action,
-            severity=severity,
-            owasp_llm_id=owasp_llm_id,
-            mitre_atlas_tactic=mitre_atlas_tactic,
-            nist_ai_rmf_function=nist_ai_rmf_function,
-            reason_code=reason_code,
-            redacted_kind_counts=redacted_kind_counts,
-            principal_id=principal_id,
-            run_tag=run_tag,
-            latency_ms=latency_ms,
-        )
+        try:
+            store.record(
+                service=service,
+                action=action,
+                severity=severity,
+                owasp_llm_id=owasp_llm_id,
+                mitre_atlas_tactic=mitre_atlas_tactic,
+                nist_ai_rmf_function=nist_ai_rmf_function,
+                reason_code=reason_code,
+                redacted_kind_counts=redacted_kind_counts,
+                principal_id=principal_id,
+                run_tag=run_tag,
+                latency_ms=latency_ms,
+            )
+        except Exception as exc:
+            now_m = time.monotonic()
+            with self._audit_warn_lock:
+                if now_m - self._last_audit_warn >= 60.0:
+                    self._last_audit_warn = now_m
+                    sys.stderr.write(
+                        f"[kryptopyle:client] audit write failed: {type(exc).__name__}\n"
+                    )
 
     def _post_json(
         self,
@@ -216,13 +241,23 @@ class KryptopyleGuardClient:
             )
         return resp.status_code, body
 
-    def sanitize(self, text: str, run_tag: Optional[str] = None) -> Dict[str, Any]:
+    def sanitize(
+        self,
+        text: str,
+        run_tag: Optional[str] = None,
+        *,
+        principal_id: str = "",
+    ) -> Dict[str, Any]:
         """Sanitize untrusted text or quarantine it fail-closed on canary traps."""
         if not isinstance(text, str):
             raise ValueError("text must be a string")
         start = time.perf_counter()
 
         if self.mode == "local":
+            if len(text.encode("utf-8")) > self.max_payload_bytes:
+                raise ValueError(
+                    f"text exceeds max_payload_bytes ({self.max_payload_bytes})"
+                )
             res = sanitize_single_pass(text, run_tag=run_tag)
             elapsed = _elapsed_ms(start)
             if res.quarantined:
@@ -234,6 +269,7 @@ class KryptopyleGuardClient:
                     mitre_atlas_tactic="AML.TA0005",
                     nist_ai_rmf_function="MANAGE",
                     reason_code="CANARY_QUARANTINE",
+                    principal_id=principal_id,
                     run_tag=res.run_tag,
                     latency_ms=elapsed,
                 )
@@ -258,6 +294,7 @@ class KryptopyleGuardClient:
                 nist_ai_rmf_function="MEASURE",
                 reason_code="SANITIZED" if kinds_map else "CLEAN",
                 redacted_kind_counts=kind_counts or None,
+                principal_id=principal_id,
                 run_tag=res.run_tag,
                 latency_ms=elapsed,
             )
@@ -337,6 +374,8 @@ class KryptopyleGuardClient:
         roles: Iterable[str],
         chunks: Sequence[Union[RetrievalChunk, Mapping[str, Any]]],
         run_tag: Optional[str] = None,
+        *,
+        principal_id: str = "",
     ) -> Dict[str, Any]:
         """Filter retrieved RAG chunks fail-closed by tenant, RBAC roles, and PII scrubbing."""
         if not isinstance(tenant_id, str):
@@ -346,6 +385,11 @@ class KryptopyleGuardClient:
         start = time.perf_counter()
 
         if self.mode == "local":
+            total_bytes = sum(len(c.text.encode("utf-8")) for c in domain_chunks)
+            if total_bytes > self.max_payload_bytes * 4:
+                raise ValueError(
+                    f"RAG chunk payload exceeds limit ({self.max_payload_bytes * 4} bytes)"
+                )
             approved, rejected = self._rag_guard.filter_chunks(
                 requesting_tenant_id=tenant_id,
                 requesting_roles=role_list,
@@ -410,6 +454,7 @@ class KryptopyleGuardClient:
                 mitre_atlas_tactic="AML.TA0009",
                 nist_ai_rmf_function="MANAGE",
                 reason_code="CHUNK_POLICY_REJECTED",
+                principal_id=principal_id,
                 run_tag=audit_tag,
                 latency_ms=elapsed,
             )
@@ -422,6 +467,7 @@ class KryptopyleGuardClient:
                 mitre_atlas_tactic="NONE",
                 nist_ai_rmf_function="MEASURE",
                 reason_code="CHUNKS_APPROVED",
+                principal_id=principal_id,
                 run_tag=audit_tag,
                 latency_ms=elapsed,
             )
@@ -510,6 +556,8 @@ class KryptopyleGuardClient:
         self,
         output_text: str,
         target_sink: str = "generic",
+        *,
+        principal_id: str = "",
     ) -> Dict[str, Any]:
         """Validate generated model output for XSS, SQLi, shell injection, and SSRF risks."""
         if not isinstance(output_text, str):
@@ -517,6 +565,10 @@ class KryptopyleGuardClient:
         start = time.perf_counter()
 
         if self.mode == "local":
+            if len(output_text.encode("utf-8")) > self.max_payload_bytes:
+                raise ValueError(
+                    f"output_text exceeds max_payload_bytes ({self.max_payload_bytes})"
+                )
             res = self._egress_filter.validate(
                 output_text=output_text,
                 target_sink=target_sink,
@@ -550,6 +602,7 @@ class KryptopyleGuardClient:
                 mitre_atlas_tactic="NONE",
                 nist_ai_rmf_function="MEASURE",
                 reason_code="EGRESS_SAFE",
+                principal_id=principal_id,
                 latency_ms=elapsed,
             )
         else:
@@ -561,6 +614,7 @@ class KryptopyleGuardClient:
                 mitre_atlas_tactic="AML.TA0005",
                 nist_ai_rmf_function="MANAGE",
                 reason_code="EGRESS_UNSAFE",
+                principal_id=principal_id,
                 latency_ms=elapsed,
             )
         return result
@@ -594,7 +648,7 @@ class KryptopyleGuardClient:
                 "egress_filter": None,
             }
 
-        sanitize_res = self.sanitize(user_text)
+        sanitize_res = self.sanitize(user_text, principal_id=principal_id)
         if not sanitize_res.get("allowed") or sanitize_res.get("quarantined"):
             return {
                 "allowed": False,
@@ -635,13 +689,32 @@ class KryptopyleGuardClient:
                 roles=roles,
                 chunks=rag_chunks,
                 run_tag=sanitize_res.get("run_tag") or None,
+                principal_id=principal_id,
             )
+            # Fail closed strictly on structured quarantine prefix (never match arbitrary chunk IDs)
+            if any(
+                str(reason).startswith("QUARANTINED:")
+                or "quarantined by security policy" in str(reason).lower()
+                or "quarantined: forbidden" in str(reason).lower()
+                for reason in rag_res.get("rejected_reasons", [])
+            ):
+                return {
+                    "allowed": False,
+                    "stage": "rag_guard",
+                    "owasp_llm_id": "LLM08:2025",
+                    "reason": "One or more retrieved RAG chunks were quarantined by security policy",
+                    "rate_budget": budget_res,
+                    "sanitizer": sanitize_res,
+                    "rag_guard": rag_res,
+                    "egress_filter": None,
+                }
 
         egress_res: Optional[Dict[str, Any]] = None
         if llm_output is not None:
             egress_res = self.validate_egress(
                 output_text=llm_output,
                 target_sink=target_sink,
+                principal_id=principal_id,
             )
             if not egress_res.get("safe"):
                 return {

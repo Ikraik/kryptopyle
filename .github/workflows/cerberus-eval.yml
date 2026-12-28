@@ -22,8 +22,10 @@ jobs:
         run: |
           AUTH_B64=$(printf 'x-access-token:%s' "$GH_TOKEN" | base64 | tr -d '\n')
           git init --object-format=sha256 .
-          git -c "http.https://github.com/.extraheader=AUTHORIZATION: basic ${AUTH_B64}" \
-            fetch --depth 1 "https://github.com/${REPO_SLUG}.git" "${TARGET_REF}"
+          GIT_CONFIG_COUNT=1 \
+            GIT_CONFIG_KEY_0="http.https://github.com/.extraheader" \
+            GIT_CONFIG_VALUE_0="AUTHORIZATION: basic ${AUTH_B64}" \
+            git fetch --depth 1 "https://github.com/${REPO_SLUG}.git" "${TARGET_REF}"
           git checkout --detach FETCH_HEAD
       - uses: actions/setup-python@v5
         with:

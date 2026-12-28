@@ -153,7 +153,10 @@ npx promptfoo@latest eval
   - Pinned SHA-256 worker public-key fingerprint verification (`TRUSTED_FP_*`) and authenticated AAD cipher-binding prevent key spoofing and cipher-downgrade attacks.
   - Per-container secret scoping in `docker-compose.yml` ensures `broker` never holds worker private keys (`NET_TRIAGE_PRIV_B64`) and workers never hold broker master keys (`CERBERUS_MASTER_KEY_B64`).
 - **Static Supply-Chain Inspection:**
-  - Uses Python `pickletools` opcode disassembly to detect unsafe `GLOBAL`, `STACK_GLOBAL`, and `REDUCE` RCE primitives without unpickling untrusted weights, alongside binary header verification for `GGUF` (v1–v3) and `Safetensors`.
+  - Uses Python `pickletools` opcode disassembly to detect unsafe `GLOBAL`, `STACK_GLOBAL`, and `REDUCE` RCE primitives without unpickling untrusted weights, alongside binary header verification for `GGUF` (v1-v3) and `Safetensors`.
+- **Shared Zero-PII Audit Log & Environment Controls:**
+  - Services mount the shared `audit_logs` Docker volume at `/var/log/kryptopyle/kryptopyle_audit.jsonl` (writable by non-root `appuser` UID `10001`).
+  - Configure `CERBERUS_AUDIT_TRIAGE_TOKEN` (protects triage mutations), `CERBERUS_AUDIT_READ_TOKEN` (optional read auth for `/events`, `/summary`, and `/viewer`), `CERBERUS_AUDIT_HASH_SALT` (salted principal hashing), and `CERBERUS_AUDIT_HMAC_KEY` (cross-process HMAC-SHA256 integrity chaining across restarts) via `.env`.
 - **Standards & Framework Mapping:**
   - **OWASP Top 10 for LLM Applications (2025):** `LLM01` (Prompt Injection), `LLM02` (Sensitive Information Disclosure), `LLM03` (Supply Chain), `LLM05` (Improper Output Handling), `LLM06` (Excessive Agency), `LLM08` (Vector & Embedding Weaknesses), `LLM10` (Unbounded Consumption).
   - **MITRE ATLAS & NIST AI RMF 1.0:** Maps deterministic runtime controls and AI-BOM inventory artifacts across `GOVERN`, `MAP`, `MEASURE`, and `MANAGE`.

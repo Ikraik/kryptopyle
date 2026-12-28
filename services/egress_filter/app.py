@@ -2,6 +2,9 @@
 
 from __future__ import annotations
 
+import os
+import sys
+import threading
 import time
 from typing import Any, Dict, Optional
 
@@ -31,7 +34,18 @@ def create_egress_filter_app(
     )
     egress_filter = OutputEgressFilter(block_private_ssrf_ips=block_private_ssrf_ips)
 
-    service = FastAPI(title="Kryptopyle Output Egress Filter Service", version=__version__)
+    enable_docs = os.getenv("CERBERUS_ENABLE_OPENAPI_DOCS", "").strip().lower() in {
+        "1",
+        "true",
+        "yes",
+    }
+    service = FastAPI(
+        title="Kryptopyle Output Egress Filter Service",
+        version=__version__,
+        docs_url="/docs" if enable_docs else None,
+        redoc_url="/redoc" if enable_docs else None,
+        openapi_url="/openapi.json" if enable_docs else None,
+    )
     service.add_middleware(
         SecurityAndBodyLimitMiddleware,
         max_body_bytes=(active_sel.max_payload_bytes * 2) + 4096,
@@ -40,13 +54,22 @@ def create_egress_filter_app(
     service.state.egress_filter = egress_filter
     service.state.audit_store = active_audit
 
+    audit_warn_lock = threading.Lock()
+    last_audit_warn = [0.0]
+
     def _emit_audit(**kwargs: Any) -> None:
         if active_audit is None:
             return
         try:
             active_audit.record(**kwargs)
-        except Exception:
-            pass
+        except Exception as exc:
+            now_m = time.monotonic()
+            with audit_warn_lock:
+                if now_m - last_audit_warn[0] >= 60.0:
+                    last_audit_warn[0] = now_m
+                    sys.stderr.write(
+                        f"[kryptopyle:egress_filter] audit write failed: {type(exc).__name__}\n"
+                    )
 
     @service.get("/healthz")
     def healthz() -> Dict[str, Any]:

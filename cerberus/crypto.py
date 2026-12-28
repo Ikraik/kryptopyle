@@ -67,7 +67,9 @@ def _decode_raw_x25519_pub(pub_b64: str) -> bytes:
         raise ValueError("Malformed base64 X25519 public key") from exc
     if len(pub_bytes) != 32:
         raise ValueError(f"Invalid X25519 public key length ({len(pub_bytes)}; expected 32)")
-    if pub_bytes in _LOW_ORDER_X25519_POINTS:
+    # Per RFC 7748, X25519 masks bit 255 before ladder evaluation
+    masked_bytes = pub_bytes[:31] + bytes([pub_bytes[31] & 0x7F])
+    if masked_bytes in _LOW_ORDER_X25519_POINTS:
         raise ValueError("Low-order X25519 public key rejected")
     # Validate curve parsing via cryptography backend
     x25519.X25519PublicKey.from_public_bytes(pub_bytes)
@@ -258,62 +260,63 @@ def agent_unwrap_session(
     if int(time.time()) >= expires_at:
         raise SessionExpiredError("Session bundle has expired")
 
-    if "cipher" not in bundle or not isinstance(bundle["cipher"], str):
-        raise PermissionError("Session bundle missing cipher suite")
-    cipher = _normalize_cipher(bundle["cipher"])
-    if allowed_ciphers is not None:
-        allowed_norm = {c.strip().lower() for c in allowed_ciphers}
-        if cipher not in allowed_norm:
-            raise PermissionError(f"Cipher '{cipher}' rejected by local worker policy")
-
-    safe_agent = _validate_identifier(str(bundle.get("agent_id", "")), "agent_id")
-    safe_session = _validate_identifier(str(bundle.get("session_id", "")), "session_id")
-    if expected_agent_id is not None and safe_agent != expected_agent_id:
-        raise PermissionError(
-            f"Bundle agent_id '{safe_agent}' does not match expected '{expected_agent_id}'"
-        )
-
-    expected_aad = f"{safe_agent}|{safe_session}|{cipher}|{expires_at}".encode("utf-8")
     try:
+        if "cipher" not in bundle or not isinstance(bundle["cipher"], str):
+            raise PermissionError("Session bundle missing cipher suite")
+        cipher = _normalize_cipher(bundle["cipher"])
+        if allowed_ciphers is not None:
+            allowed_norm = {c.strip().lower() for c in allowed_ciphers}
+            if cipher not in allowed_norm:
+                raise PermissionError(f"Cipher '{cipher}' rejected by local worker policy")
+
+        safe_agent = _validate_identifier(str(bundle.get("agent_id", "")), "agent_id")
+        safe_session = _validate_identifier(str(bundle.get("session_id", "")), "session_id")
+        if expected_agent_id is not None and safe_agent != expected_agent_id:
+            raise PermissionError(
+                f"Bundle agent_id '{safe_agent}' does not match expected '{expected_agent_id}'"
+            )
+
+        expected_aad = f"{safe_agent}|{safe_session}|{cipher}|{expires_at}".encode("utf-8")
         aad = base64.b64decode(str(bundle["aad_b64"]).encode("ascii"), validate=True)
         nonce = base64.b64decode(str(bundle["nonce_b64"]).encode("ascii"), validate=True)
         ciphertext = base64.b64decode(
             str(bundle["ciphertext_b64"]).encode("ascii"), validate=True
         )
         priv_raw = base64.b64decode(agent_priv_b64.encode("ascii"), validate=True)
-    except (KeyError, UnicodeEncodeError, binascii.Error, ValueError) as exc:
-        raise PermissionError("Malformed session bundle encoding") from exc
 
-    if len(nonce) != 12:
-        raise PermissionError("Invalid AEAD nonce length (expected 12 bytes)")
-    if len(priv_raw) != 32:
-        raise ValueError("Invalid X25519 private key length")
-    if not secrets.compare_digest(aad, expected_aad):
-        raise PermissionError("Session AAD binding mismatch")
+        if len(nonce) != 12:
+            raise PermissionError("Invalid AEAD nonce length (expected 12 bytes)")
+        if len(priv_raw) != 32:
+            raise PermissionError("Invalid X25519 private key length")
+        if not secrets.compare_digest(aad, expected_aad):
+            raise PermissionError("Session AAD binding mismatch")
 
-    agent_priv = x25519.X25519PrivateKey.from_private_bytes(priv_raw)
-    agent_pub_raw = agent_priv.public_key().public_bytes(
-        encoding=serialization.Encoding.Raw,
-        format=serialization.PublicFormat.Raw,
-    )
-    ephem_pub_raw = _decode_raw_x25519_pub(str(bundle["broker_ephem_pub_b64"]))
-    broker_ephem_pub = x25519.X25519PublicKey.from_public_bytes(ephem_pub_raw)
-    shared_secret = agent_priv.exchange(broker_ephem_pub)
-    if shared_secret == bytes(32):
-        raise PermissionError("Degenerate X25519 shared secret rejected")
+        agent_priv = x25519.X25519PrivateKey.from_private_bytes(priv_raw)
+        agent_pub_raw = agent_priv.public_key().public_bytes(
+            encoding=serialization.Encoding.Raw,
+            format=serialization.PublicFormat.Raw,
+        )
+        ephem_pub_raw = _decode_raw_x25519_pub(str(bundle["broker_ephem_pub_b64"]))
+        broker_ephem_pub = x25519.X25519PublicKey.from_public_bytes(ephem_pub_raw)
+        shared_secret = agent_priv.exchange(broker_ephem_pub)
+        if shared_secret == bytes(32):
+            raise PermissionError("Degenerate X25519 shared secret rejected")
 
-    session_key = _derive_session_key(
-        shared_secret,
-        safe_session,
-        safe_agent,
-        cipher=cipher,
-        ephem_pub_bytes=ephem_pub_raw,
-        agent_pub_bytes=agent_pub_raw,
-    )
+        session_key = _derive_session_key(
+            shared_secret,
+            safe_session,
+            safe_agent,
+            cipher=cipher,
+            ephem_pub_bytes=ephem_pub_raw,
+            agent_pub_bytes=agent_pub_raw,
+        )
 
-    aead = _make_aead(cipher, session_key)
-    try:
+        aead = _make_aead(cipher, session_key)
         plaintext = aead.decrypt(nonce, ciphertext, aad)
+        return json.loads(plaintext.decode("utf-8"))
+    except SessionExpiredError:
+        raise
+    except PermissionError:
+        raise
     except Exception as exc:
-        raise PermissionError("Session bundle authentication failed") from exc
-    return json.loads(plaintext.decode("utf-8"))
+        raise PermissionError("Session bundle verification or decoding failed") from exc

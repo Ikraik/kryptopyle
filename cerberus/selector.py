@@ -24,6 +24,7 @@ STATELESS_UTILITY_SERVICES: Tuple[str, ...] = (
     "egress_filter",
     "rag_guard",
     "rate_budget",
+    "audit_logger",
 )
 
 

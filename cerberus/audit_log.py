@@ -3,16 +3,21 @@
 from __future__ import annotations
 
 import argparse
+import contextlib
+import hashlib
+import hmac
 import json
+import math
 import os
 import pathlib
 import re
 import secrets
 import sys
 import threading
+import time
 from dataclasses import dataclass
 from datetime import datetime, timedelta, timezone
-from typing import Any, Dict, List, Optional, Sequence, Tuple
+from typing import Any, Dict, Iterator, List, Optional, Sequence, Tuple
 
 from cerberus.sanitizer import sanitize_single_pass
 
@@ -65,18 +70,71 @@ def _scrub_text(val: str, max_len: int = 240) -> str:
     return cleaned[:limit]
 
 
+_MAX_SINCE_MINUTES = 5_256_000.0
+
+
+@contextlib.contextmanager
+def _cross_process_lock(lock_path: pathlib.Path) -> Iterator[None]:
+    """Acquire an OS-level advisory lock across processes on Windows or POSIX."""
+    lock_path.parent.mkdir(parents=True, exist_ok=True)
+    fh = lock_path.open("a+b")
+    try:
+        fh.seek(0, os.SEEK_END)
+        if fh.tell() == 0:
+            fh.write(b"0")
+            fh.flush()
+        if os.name == "nt":
+            import msvcrt
+
+            for _ in range(200):
+                try:
+                    fh.seek(0)
+                    msvcrt.locking(fh.fileno(), msvcrt.LK_NBLCK, 1)
+                    break
+                except OSError:
+                    time.sleep(0.01)
+            else:
+                fh.seek(0)
+                msvcrt.locking(fh.fileno(), msvcrt.LK_LOCK, 1)
+            try:
+                yield
+            finally:
+                fh.seek(0)
+                msvcrt.locking(fh.fileno(), msvcrt.LK_UNLCK, 1)
+        else:
+            import fcntl
+
+            fcntl.flock(fh.fileno(), fcntl.LOCK_EX)
+            try:
+                yield
+            finally:
+                fcntl.flock(fh.fileno(), fcntl.LOCK_UN)
+    finally:
+        fh.close()
+
+
 def hash_principal(principal_id: str, salt: str = "") -> str:
     """Return a 12-char lowercase SHA-256 hex digest of '<salt>:<principal_id>', or ''."""
     if not principal_id or not str(principal_id).strip():
         return ""
-    import hashlib
-
     digest = hashlib.sha256(f"{salt}:{principal_id}".encode("utf-8")).hexdigest()
     return digest[:12]
 
 
-def _sanitize_kind_counts(counts: Optional[Dict[str, int]]) -> Dict[str, int]:
-    """Keep only scrubbed string category keys and non-negative integer counts."""
+def _safe_float(raw: Any, default: float = 0.0) -> float:
+    try:
+        val = float(raw)
+    except (TypeError, ValueError):
+        return default
+    return val if math.isfinite(val) else default
+
+
+def _sanitize_kind_counts(
+    counts: Optional[Dict[str, int]],
+    *,
+    scrub_keys: bool = True,
+) -> Dict[str, int]:
+    """Keep only validated string category keys and non-negative integer counts."""
     if not counts or not isinstance(counts, dict):
         return {}
     clean: Dict[str, int] = {}
@@ -85,7 +143,7 @@ def _sanitize_kind_counts(counts: Optional[Dict[str, int]]) -> Dict[str, int]:
             continue
         if isinstance(raw_val, bool) or not isinstance(raw_val, int) or raw_val < 0:
             continue
-        scrubbed_key = _scrub_text(raw_key, max_len=32)
+        scrubbed_key = _scrub_text(raw_key, max_len=32) if scrub_keys else raw_key.strip()[:32]
         if not scrubbed_key or not _SAFE_KIND_KEY_RE.fullmatch(scrubbed_key):
             continue
         clean[scrubbed_key] = clean.get(scrubbed_key, 0) + raw_val
@@ -140,27 +198,136 @@ class AuditLogStore:
         log_path: str | pathlib.Path,
         max_bytes: int = DEFAULT_MAX_BYTES,
         hash_salt: str = "",
+        hmac_key: Optional[bytes] = None,
     ) -> None:
         self.log_path = pathlib.Path(log_path)
         self.backup_path = self.log_path.with_name(self.log_path.name + ".1")
         self.max_bytes = max(1, int(max_bytes))
         self.hash_salt = str(hash_salt)
+        self._hmac_key: Optional[bytes] = hmac_key
+        self._last_chain_hmac: str = "0" * 64
+        self._cache_stat_key: Optional[
+            Tuple[Optional[Tuple[int, int, int]], Optional[Tuple[int, int, int]]]
+        ] = None
+        self._cached_events: Dict[str, Dict[str, Any]] = {}
+        self._cached_order: Dict[str, int] = {}
         self._lock = threading.RLock()
 
+    def _compute_record_hmac(self, payload: Dict[str, Any]) -> str:
+        assert self._hmac_key is not None
+        core = {k: v for k, v in payload.items() if k != "record_hmac"}
+        canonical = json.dumps(core, sort_keys=True, separators=(",", ":"), ensure_ascii=True).encode("utf-8")
+        return hmac.new(self._hmac_key, canonical, hashlib.sha256).hexdigest()
+
+    @staticmethod
+    def _file_stat_key(path: pathlib.Path) -> Optional[Tuple[int, int, int]]:
+        try:
+            st = path.stat()
+            return (st.st_size, st.st_mtime_ns, st.st_ino)
+        except OSError:
+            return None
+
+    def _read_tail_hmac_unlocked(self) -> str:
+        for candidate in (self.log_path, self.backup_path):
+            if not candidate.exists():
+                continue
+            try:
+                with candidate.open("rb") as fh:
+                    fh.seek(0, os.SEEK_END)
+                    size = fh.tell()
+                    if size <= 0:
+                        continue
+                    read_size = min(size, 65536)
+                    fh.seek(size - read_size)
+                    tail = fh.read().splitlines()
+            except OSError:
+                continue
+            for raw_line in reversed(tail):
+                line = raw_line.strip()
+                if not line:
+                    continue
+                try:
+                    obj = json.loads(line.decode("utf-8", errors="replace"))
+                except (ValueError, TypeError):
+                    continue
+                if isinstance(obj, dict) and isinstance(obj.get("record_hmac"), str):
+                    return obj["record_hmac"]
+        return "0" * 64
+
     def _append_record_unlocked(self, payload: Dict[str, Any]) -> None:
-        line_bytes = (
-            json.dumps(payload, separators=(",", ":"), ensure_ascii=True) + "\n"
-        ).encode("utf-8")
-        self.log_path.parent.mkdir(parents=True, exist_ok=True)
-        if self.log_path.exists():
-            current_size = self.log_path.stat().st_size
-            if current_size > 0 and (current_size + len(line_bytes)) > self.max_bytes:
-                os.replace(self.log_path, self.backup_path)
-        with self.log_path.open("ab") as fh:
-            fh.write(line_bytes)
-            fh.flush()
+        lock_path = self.log_path.with_name(self.log_path.name + ".lock")
+        with _cross_process_lock(lock_path):
+            record_obj = dict(payload)
+            if self._hmac_key is not None:
+                prev_hmac = self._read_tail_hmac_unlocked()
+                record_obj["prev_hmac"] = prev_hmac
+                rec_hmac = self._compute_record_hmac(record_obj)
+                record_obj["record_hmac"] = rec_hmac
+                self._last_chain_hmac = rec_hmac
+            line_bytes = (
+                json.dumps(record_obj, separators=(",", ":"), ensure_ascii=True) + "\n"
+            ).encode("utf-8")
+            self.log_path.parent.mkdir(parents=True, exist_ok=True)
+            if self.log_path.exists():
+                current_size = self.log_path.stat().st_size
+                if current_size > 0 and (current_size + len(line_bytes)) > self.max_bytes:
+                    os.replace(self.log_path, self.backup_path)
+            with self.log_path.open("ab") as fh:
+                fh.write(line_bytes)
+                fh.flush()
+                os.fsync(fh.fileno())
+            self._cache_stat_key = None
+
+    def verify_integrity(self) -> Tuple[bool, str]:
+        """Verify HMAC chain integrity when hmac_key is configured."""
+        if self._hmac_key is None:
+            return False, "Audit store has no hmac_key configured"
+        with self._lock:
+            prev = "0" * 64
+            saw_any = False
+            for candidate in (self.backup_path, self.log_path):
+                if not candidate.exists():
+                    continue
+                with candidate.open("r", encoding="utf-8", errors="replace") as fh:
+                    for line_no, raw_line in enumerate(fh, start=1):
+                        line = raw_line.strip()
+                        if not line:
+                            continue
+                        try:
+                            obj = json.loads(line)
+                        except (ValueError, TypeError):
+                            return False, f"Malformed JSON at {candidate.name}:{line_no}"
+                        if not isinstance(obj, dict):
+                            return False, f"Non-object line at {candidate.name}:{line_no}"
+                        claimed_prev = obj.get("prev_hmac")
+                        claimed_hmac = obj.get("record_hmac")
+                        if not isinstance(claimed_prev, str) or not isinstance(claimed_hmac, str):
+                            return False, f"Missing HMAC chain fields at {candidate.name}:{line_no}"
+                        if saw_any and not secrets.compare_digest(
+                            claimed_prev.encode("ascii", errors="ignore"),
+                            prev.encode("ascii"),
+                        ):
+                            return False, f"Broken prev_hmac at {candidate.name}:{line_no}"
+                        expected = self._compute_record_hmac(obj)
+                        if not secrets.compare_digest(
+                            expected.encode("ascii"),
+                            claimed_hmac.encode("ascii", errors="ignore"),
+                        ):
+                            return False, f"HMAC mismatch at {candidate.name}:{line_no}"
+                        prev = claimed_hmac
+                        saw_any = True
+            return True, "Audit HMAC chain verified"
 
     def _replay_events_unlocked(self) -> Tuple[Dict[str, Dict[str, Any]], Dict[str, int]]:
+        stat_key = (
+            self._file_stat_key(self.backup_path),
+            self._file_stat_key(self.log_path),
+        )
+        if self._cache_stat_key == stat_key:
+            return (
+                {k: dict(v) for k, v in self._cached_events.items()},
+                dict(self._cached_order),
+            )
         events: Dict[str, Dict[str, Any]] = {}
         order: Dict[str, int] = {}
         seq = 0
@@ -185,7 +352,7 @@ class AuditLogStore:
                             continue
                         raw_counts = obj.get("redacted_kind_counts")
                         kind_counts = (
-                            _sanitize_kind_counts(raw_counts)
+                            _sanitize_kind_counts(raw_counts, scrub_keys=False)
                             if isinstance(raw_counts, dict)
                             else {}
                         )
@@ -206,7 +373,7 @@ class AuditLogStore:
                             "redacted_kind_counts": kind_counts,
                             "principal_hash": str(obj.get("principal_hash", "")),
                             "run_tag": str(obj.get("run_tag", "")),
-                            "latency_ms": float(obj.get("latency_ms", 0.0)),
+                            "latency_ms": _safe_float(obj.get("latency_ms", 0.0)),
                             "triage_status": str(
                                 obj.get("triage_status", "UNREVIEWED")
                             ),
@@ -231,6 +398,9 @@ class AuditLogStore:
                             events[eid]["triaged_at_utc"] = str(
                                 obj.get("triaged_at_utc", "")
                             )
+        self._cache_stat_key = stat_key
+        self._cached_events = {k: dict(v) for k, v in events.items()}
+        self._cached_order = dict(order)
         return events, order
 
     def record(
@@ -259,7 +429,7 @@ class AuditLogStore:
                 f"Invalid severity '{severity}'. Must be one of: {sorted(VALID_SEVERITIES)}"
             )
 
-        clean_latency = round(max(0.0, float(latency_ms)), 3)
+        clean_latency = round(max(0.0, _safe_float(latency_ms)), 3)
         event = AuditEvent(
             timestamp_utc=_utc_now_iso(),
             event_id=secrets.token_hex(8),
@@ -335,9 +505,12 @@ class AuditLogStore:
         triage_f = triage_status.strip().lower() if triage_status else None
         cutoff: Optional[datetime] = None
         if since_minutes is not None:
-            cutoff = datetime.now(timezone.utc) - timedelta(
-                minutes=max(0.0, float(since_minutes))
-            )
+            minutes_val = float(since_minutes)
+            if not math.isfinite(minutes_val) or minutes_val < 0.0 or minutes_val > _MAX_SINCE_MINUTES:
+                raise ValueError(
+                    f"since_minutes must be a finite number between 0 and {_MAX_SINCE_MINUTES:.0f}"
+                )
+            cutoff = datetime.now(timezone.utc) - timedelta(minutes=minutes_val)
 
         with self._lock:
             events, order = self._replay_events_unlocked()
@@ -598,7 +771,9 @@ def get_audit_store_from_env() -> Optional[AuditLogStore]:
     if not raw_path:
         return None
     salt = os.getenv("CERBERUS_AUDIT_HASH_SALT", "")
-    return AuditLogStore(log_path=raw_path, hash_salt=salt)
+    raw_hmac = os.getenv("CERBERUS_AUDIT_HMAC_KEY", "").strip()
+    hmac_key = raw_hmac.encode("utf-8") if raw_hmac else None
+    return AuditLogStore(log_path=raw_path, hash_salt=salt, hmac_key=hmac_key)
 
 
 def _build_parser() -> argparse.ArgumentParser:
@@ -675,9 +850,12 @@ def main(argv: Optional[Sequence[str]] = None) -> int:
         or os.getenv("CERBERUS_AUDIT_LOG_PATH", "").strip()
         or DEFAULT_AUDIT_LOG_PATH
     )
+    raw_hmac = os.getenv("CERBERUS_AUDIT_HMAC_KEY", "").strip()
+    hmac_key = raw_hmac.encode("utf-8") if raw_hmac else None
     store = AuditLogStore(
         log_path=resolved_path,
         hash_salt=os.getenv("CERBERUS_AUDIT_HASH_SALT", ""),
+        hmac_key=hmac_key,
     )
 
     try:

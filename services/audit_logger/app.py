@@ -3,11 +3,13 @@
 from __future__ import annotations
 
 import html
+import math
 import os
+import re
 import secrets
 from typing import Any, Dict, List, Optional
 
-from fastapi import FastAPI, Header, HTTPException, Query
+from fastapi import FastAPI, Header, HTTPException, Path, Query
 from fastapi.responses import HTMLResponse
 from pydantic import BaseModel, Field
 
@@ -23,7 +25,7 @@ from cerberus.audit_log import (
 from cerberus.selector import RuntimeSelection, select_runtime_profile
 from services._http_guards import SecurityAndBodyLimitMiddleware
 
-_VIEWER_CSP = "default-src 'self'; style-src 'unsafe-inline'; script-src 'unsafe-inline'"
+_TEMPLATE_TOKEN_RE = re.compile(r"__([A-Z_]+)__")
 
 _VIEWER_HTML_TEMPLATE = """<!DOCTYPE html>
 <html lang="en">
@@ -31,7 +33,7 @@ _VIEWER_HTML_TEMPLATE = """<!DOCTYPE html>
 <meta charset="utf-8">
 <meta name="viewport" content="width=device-width, initial-scale=1">
 <title>Kryptopyle Governance Audit Viewer</title>
-<style>
+<style nonce="__CSP_NONCE__">
   :root {
     --bg: #0f172a;
     --panel: #1e293b;
@@ -124,6 +126,7 @@ _VIEWER_HTML_TEMPLATE = """<!DOCTYPE html>
     color: var(--text);
     border-color: var(--border);
   }
+  #f-limit { width: 76px; }
   .table-wrap {
     overflow-x: auto;
     background: var(--panel);
@@ -189,7 +192,7 @@ _VIEWER_HTML_TEMPLATE = """<!DOCTYPE html>
   </div>
   <div class="field">
     <label for="f-limit">Limit</label>
-    <input id="f-limit" name="limit" type="number" min="1" max="500" value="__VAL_LIMIT__" style="width:76px">
+    <input id="f-limit" name="limit" type="number" min="1" max="500" value="__VAL_LIMIT__">
   </div>
   <button type="submit">Apply Filters</button>
   <button type="button" class="secondary" id="refresh-btn">Refresh</button>
@@ -218,7 +221,7 @@ _VIEWER_HTML_TEMPLATE = """<!DOCTYPE html>
 </div>
 <div class="status-line" id="status-line">Showing __VISIBLE_COUNT__ event(s).</div>
 
-<script>
+<script nonce="__CSP_NONCE__">
 (function () {
   "use strict";
   function makeCell(text, useCode) {
@@ -365,6 +368,7 @@ def _render_viewer_html(
     owasp: Optional[str],
     triage_status: Optional[str],
     limit: int,
+    csp_nonce: str,
 ) -> str:
     by_action = summary.get("by_action", {})
     by_triage = summary.get("by_triage_status", {})
@@ -399,28 +403,24 @@ def _render_viewer_html(
             )
         rows_html = "".join(row_parts)
 
-    return (
-        _VIEWER_HTML_TEMPLATE.replace("__VERSION__", _esc(__version__))
-        .replace("__TOTAL_EVENTS__", _esc(summary.get("total_events", 0)))
-        .replace("__BLOCKED_COUNT__", _esc(blocked))
-        .replace("__FP_COUNT__", _esc(by_triage.get("FALSE_POSITIVE", 0)))
-        .replace("__UNREVIEWED_COUNT__", _esc(by_triage.get("UNREVIEWED", 0)))
-        .replace("__VAL_SERVICE__", _esc(service or ""))
-        .replace("__VAL_OWASP__", _esc(owasp or ""))
-        .replace("__VAL_LIMIT__", _esc(limit))
-        .replace(
-            "__ACTION_OPTIONS__", _render_options(sorted(VALID_ACTIONS), action)
-        )
-        .replace(
-            "__SEVERITY_OPTIONS__",
-            _render_options(sorted(VALID_SEVERITIES), severity),
-        )
-        .replace(
-            "__TRIAGE_OPTIONS__",
-            _render_options(sorted(VALID_TRIAGE_STATUSES), triage_status),
-        )
-        .replace("__INITIAL_ROWS__", rows_html)
-        .replace("__VISIBLE_COUNT__", _esc(len(events)))
+    replacements = {
+        "CSP_NONCE": _esc(csp_nonce),
+        "VERSION": _esc(__version__),
+        "TOTAL_EVENTS": _esc(summary.get("total_events", 0)),
+        "BLOCKED_COUNT": _esc(blocked),
+        "FP_COUNT": _esc(by_triage.get("FALSE_POSITIVE", 0)),
+        "UNREVIEWED_COUNT": _esc(by_triage.get("UNREVIEWED", 0)),
+        "VAL_SERVICE": _esc(service or ""),
+        "VAL_OWASP": _esc(owasp or ""),
+        "VAL_LIMIT": _esc(limit),
+        "ACTION_OPTIONS": _render_options(sorted(VALID_ACTIONS), action),
+        "SEVERITY_OPTIONS": _render_options(sorted(VALID_SEVERITIES), severity),
+        "TRIAGE_OPTIONS": _render_options(sorted(VALID_TRIAGE_STATUSES), triage_status),
+        "INITIAL_ROWS": rows_html,
+        "VISIBLE_COUNT": _esc(len(events)),
+    }
+    return _TEMPLATE_TOKEN_RE.sub(
+        lambda m: replacements.get(m.group(1), m.group(0)), _VIEWER_HTML_TEMPLATE
     )
 
 
@@ -428,6 +428,7 @@ def create_audit_logger_app(
     store: Optional[AuditLogStore] = None,
     selection: Optional[RuntimeSelection] = None,
     triage_token: Optional[str] = None,
+    read_token: Optional[str] = None,
 ) -> FastAPI:
     active_sel = selection if selection is not None else select_runtime_profile()
     active_store = (
@@ -436,13 +437,41 @@ def create_audit_logger_app(
         else (get_audit_store_from_env() or AuditLogStore(DEFAULT_AUDIT_LOG_PATH))
     )
 
-    service = FastAPI(title="Kryptopyle Audit Logger Service", version=__version__)
+    enable_docs = os.getenv("CERBERUS_ENABLE_OPENAPI_DOCS", "").strip().lower() in {
+        "1",
+        "true",
+        "yes",
+    }
+    service = FastAPI(
+        title="Kryptopyle Audit Logger Service",
+        version=__version__,
+        docs_url="/docs" if enable_docs else None,
+        redoc_url="/redoc" if enable_docs else None,
+        openapi_url="/openapi.json" if enable_docs else None,
+    )
     service.add_middleware(
         SecurityAndBodyLimitMiddleware,
         max_body_bytes=(active_sel.max_payload_bytes * 2) + 4096,
     )
     service.state.selection = active_sel
     service.state.store = active_store
+
+    def _check_read_auth(provided_hdr: Optional[str]) -> None:
+        expected = (
+            read_token
+            if read_token is not None
+            else os.getenv("CERBERUS_AUDIT_READ_TOKEN", "")
+        ).strip()
+        if not expected:
+            return
+        provided = (provided_hdr or "").strip()
+        if not provided or not secrets.compare_digest(
+            provided.encode("utf-8"), expected.encode("utf-8")
+        ):
+            raise HTTPException(
+                status_code=403,
+                detail="Read token missing or invalid",
+            )
 
     @service.get("/healthz")
     def healthz() -> Dict[str, Any]:
@@ -459,49 +488,73 @@ def create_audit_logger_app(
 
     @service.get("/events")
     def list_events(
-        service_name: Optional[str] = Query(default=None, alias="service"),
-        action: Optional[str] = None,
-        severity: Optional[str] = None,
-        owasp: Optional[str] = None,
-        triage_status: Optional[str] = None,
-        since_minutes: Optional[float] = Query(default=None, ge=0),
+        service_name: Optional[str] = Query(default=None, alias="service", max_length=64),
+        action: Optional[str] = Query(default=None, max_length=64),
+        severity: Optional[str] = Query(default=None, max_length=64),
+        owasp: Optional[str] = Query(default=None, max_length=64),
+        triage_status: Optional[str] = Query(default=None, max_length=64),
+        since_minutes: Optional[float] = Query(default=None, ge=0, le=5256000),
         limit: int = Query(default=100, ge=1, le=500),
+        x_cerberus_read_token: Optional[str] = Header(
+            default=None, alias="X-Cerberus-Read-Token"
+        ),
     ) -> Dict[str, Any]:
-        events = active_store.query(
-            service=service_name,
-            action=action,
-            severity=severity,
-            owasp_llm_id=owasp,
-            triage_status=triage_status,
-            since_minutes=since_minutes,
-            limit=limit,
-        )
+        _check_read_auth(x_cerberus_read_token)
+        if since_minutes is not None and not math.isfinite(since_minutes):
+            raise HTTPException(status_code=400, detail="since_minutes must be finite")
+        try:
+            events = active_store.query(
+                service=service_name,
+                action=action,
+                severity=severity,
+                owasp_llm_id=owasp,
+                triage_status=triage_status,
+                since_minutes=since_minutes,
+                limit=limit,
+            )
+        except ValueError as exc:
+            raise HTTPException(status_code=400, detail=str(exc)) from exc
         return {"count": len(events), "events": events}
 
     @service.get("/summary")
-    def get_summary() -> Dict[str, Any]:
+    def get_summary(
+        x_cerberus_read_token: Optional[str] = Header(
+            default=None, alias="X-Cerberus-Read-Token"
+        ),
+    ) -> Dict[str, Any]:
+        _check_read_auth(x_cerberus_read_token)
         return active_store.summarize()
 
     @service.get("/viewer", response_class=HTMLResponse)
     def viewer(
-        service_name: Optional[str] = Query(default=None, alias="service"),
-        action: Optional[str] = None,
-        severity: Optional[str] = None,
-        owasp: Optional[str] = None,
-        triage_status: Optional[str] = None,
-        since_minutes: Optional[float] = Query(default=None, ge=0),
+        service_name: Optional[str] = Query(default=None, alias="service", max_length=64),
+        action: Optional[str] = Query(default=None, max_length=64),
+        severity: Optional[str] = Query(default=None, max_length=64),
+        owasp: Optional[str] = Query(default=None, max_length=64),
+        triage_status: Optional[str] = Query(default=None, max_length=64),
+        since_minutes: Optional[float] = Query(default=None, ge=0, le=5256000),
         limit: int = Query(default=100, ge=1, le=500),
+        x_cerberus_read_token: Optional[str] = Header(
+            default=None, alias="X-Cerberus-Read-Token"
+        ),
     ) -> HTMLResponse:
-        events = active_store.query(
-            service=service_name,
-            action=action,
-            severity=severity,
-            owasp_llm_id=owasp,
-            triage_status=triage_status,
-            since_minutes=since_minutes,
-            limit=limit,
-        )
+        _check_read_auth(x_cerberus_read_token)
+        if since_minutes is not None and not math.isfinite(since_minutes):
+            raise HTTPException(status_code=400, detail="since_minutes must be finite")
+        try:
+            events = active_store.query(
+                service=service_name,
+                action=action,
+                severity=severity,
+                owasp_llm_id=owasp,
+                triage_status=triage_status,
+                since_minutes=since_minutes,
+                limit=limit,
+            )
+        except ValueError as exc:
+            raise HTTPException(status_code=400, detail=str(exc)) from exc
         summary = active_store.summarize()
+        csp_nonce = secrets.token_urlsafe(16)
         page_html = _render_viewer_html(
             events=events,
             summary=summary,
@@ -511,16 +564,22 @@ def create_audit_logger_app(
             owasp=owasp,
             triage_status=triage_status,
             limit=limit,
+            csp_nonce=csp_nonce,
+        )
+        csp_header = (
+            f"default-src 'self'; style-src 'nonce-{csp_nonce}'; "
+            f"script-src 'nonce-{csp_nonce}'; object-src 'none'; "
+            "base-uri 'none'; frame-ancestors 'none'; form-action 'self'"
         )
         return HTMLResponse(
             content=page_html,
-            headers={"Content-Security-Policy": _VIEWER_CSP},
+            headers={"Content-Security-Policy": csp_header},
         )
 
     @service.post("/events/{event_id}/triage")
     def triage_event(
-        event_id: str,
         req: TriageRequest,
+        event_id: str = Path(..., pattern=r"^[0-9a-f]{16}$"),
         x_cerberus_triage_token: Optional[str] = Header(
             default=None, alias="X-Cerberus-Triage-Token"
         ),
@@ -550,7 +609,7 @@ def create_audit_logger_app(
                 analyst_note=req.analyst_note,
             )
         except KeyError as exc:
-            raise HTTPException(status_code=404, detail=str(exc)) from exc
+            raise HTTPException(status_code=404, detail="Audit event not found") from exc
         except ValueError as exc:
             raise HTTPException(status_code=400, detail=str(exc)) from exc
 

@@ -5,15 +5,15 @@ ENV PYTHONDONTWRITEBYTECODE=1 \
 
 WORKDIR /app
 
-RUN adduser --disabled-password --gecos "" --uid 10001 appuser
+RUN adduser --disabled-password --gecos "" --uid 10001 appuser && mkdir -p /var/log/kryptopyle && chown appuser:appuser /var/log/kryptopyle
 
 COPY requirements.txt .
 RUN pip install --no-cache-dir -r requirements.txt
 
-COPY --chown=appuser:appuser cerberus ./cerberus
-COPY --chown=appuser:appuser services/__init__.py ./services/__init__.py
-COPY --chown=appuser:appuser services/_http_guards.py ./services/_http_guards.py
-COPY --chown=appuser:appuser services/sanitizer ./services/sanitizer
+COPY cerberus ./cerberus
+COPY services/__init__.py ./services/__init__.py
+COPY services/_http_guards.py ./services/_http_guards.py
+COPY services/sanitizer ./services/sanitizer
 
 USER appuser
 

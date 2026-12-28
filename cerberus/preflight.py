@@ -288,12 +288,34 @@ def _check_compose_file(compose_path: pathlib.Path) -> List[PreflightCheck]:
                 )
             )
 
-        if any(_BROKER_PIN_RE.search(line) for line in broker_lines):
+        broker_pin_lines = [line for line in broker_lines if _BROKER_PIN_RE.search(line)]
+        pin_disabled = any(
+            re.search(r"(?:=|:-)\s*['\"]?(?:0|false|no)['\"]?\s*$", line, re.IGNORECASE)
+            for line in broker_pin_lines
+        )
+        unpinned_enabled = any(
+            re.search(
+                r"\bCERBERUS_ALLOW_UNPINNED_DEV\b.*?(?:=|:-)\s*['\"]?(?:1|true|yes)['\"]?\s*$",
+                line,
+                re.IGNORECASE,
+            )
+            for line in broker_lines
+        )
+        if broker_pin_lines and not pin_disabled and not unpinned_enabled:
             checks.append(
                 PreflightCheck(
                     name="compose.broker_pin_env",
                     status="PASS",
-                    message="Broker service configures CERBERUS_REQUIRE_PINNED_FP.",
+                    message="Broker service configures CERBERUS_REQUIRE_PINNED_FP fail-closed.",
+                )
+            )
+        elif pin_disabled or unpinned_enabled:
+            checks.append(
+                PreflightCheck(
+                    name="compose.broker_pin_env",
+                    status="ERROR",
+                    message="Broker service disables fingerprint pinning or enables unpinned dev mode.",
+                    remediation="Set CERBERUS_REQUIRE_PINNED_FP=${CERBERUS_REQUIRE_PINNED_FP:-1} and remove CERBERUS_ALLOW_UNPINNED_DEV=1.",
                 )
             )
         else:
@@ -324,16 +346,23 @@ def _check_compose_file(compose_path: pathlib.Path) -> List[PreflightCheck]:
                 )
             )
 
-    net_triage_lines = service_blocks.get("net_triage")
-    if net_triage_lines is not None and any(
-        _MASTER_KEY_RE.search(line) for line in net_triage_lines
-    ):
+    leaked_priv_svcs = sorted(
+        svc
+        for svc, lines in service_blocks.items()
+        if svc != "net_triage" and any(_NET_TRIAGE_PRIV_RE.search(line) for line in lines)
+    )
+    leaked_master_svcs = sorted(
+        svc
+        for svc, lines in service_blocks.items()
+        if svc != "broker" and any(_MASTER_KEY_RE.search(line) for line in lines)
+    )
+    if leaked_master_svcs:
         checks.append(
             PreflightCheck(
                 name="compose.net_triage_secret_isolation",
                 status="ERROR",
-                message="net_triage worker must not receive CERBERUS_MASTER_KEY_B64.",
-                remediation="Remove CERBERUS_MASTER_KEY_B64 from net_triage environment.",
+                message=f"CERBERUS_MASTER_KEY_B64 leaked into non-broker service(s): {', '.join(leaked_master_svcs)}.",
+                remediation="Scope CERBERUS_MASTER_KEY_B64 strictly to the broker service.",
             )
         )
     else:
@@ -341,7 +370,73 @@ def _check_compose_file(compose_path: pathlib.Path) -> List[PreflightCheck]:
             PreflightCheck(
                 name="compose.net_triage_secret_isolation",
                 status="PASS",
-                message="CERBERUS_MASTER_KEY_B64 is absent from net_triage worker.",
+                message="CERBERUS_MASTER_KEY_B64 is absent from net_triage worker and all non-broker services.",
+            )
+        )
+    if leaked_priv_svcs:
+        checks.append(
+            PreflightCheck(
+                name="compose.all_services_priv_isolation",
+                status="ERROR",
+                message=f"NET_TRIAGE_PRIV_B64 leaked into non-worker service(s): {', '.join(leaked_priv_svcs)}.",
+                remediation="Scope NET_TRIAGE_PRIV_B64 strictly to net_triage.",
+            )
+        )
+
+    non_loopback_ports: List[str] = []
+    for svc_name, lines in service_blocks.items():
+        ports_indent: Optional[int] = None
+        for line in lines:
+            stripped = line.lstrip(" ")
+            indent = len(line) - len(stripped)
+            if ports_indent is not None:
+                if indent <= ports_indent:
+                    ports_indent = None
+                elif stripped.startswith("-"):
+                    spec = stripped[1:].strip().strip("'\"")
+                    if spec.startswith(("target:", "published:", "host_ip:", "protocol:", "mode:")):
+                        if spec.startswith("host_ip:"):
+                            hip = spec.split(":", 1)[1].strip().strip("'\"")
+                            if hip not in {"127.0.0.1", "::1"}:
+                                non_loopback_ports.append(f"{svc_name}:host_ip={hip}")
+                    elif spec and not (
+                        spec.startswith("127.0.0.1:") or spec.startswith("[::1]:")
+                    ):
+                        non_loopback_ports.append(f"{svc_name}:{spec}")
+                    continue
+                elif stripped.startswith("host_ip:"):
+                    hip = stripped.split(":", 1)[1].strip().strip("'\"")
+                    if hip not in {"127.0.0.1", "::1"}:
+                        non_loopback_ports.append(f"{svc_name}:host_ip={hip}")
+                    continue
+                elif stripped.startswith("published:"):
+                    continue
+            if re.match(r"^ports\s*:", stripped):
+                ports_indent = indent
+                rhs = stripped.split(":", 1)[1].strip()
+                if rhs.startswith("[") and rhs.endswith("]"):
+                    for item in rhs[1:-1].split(","):
+                        spec = item.strip().strip("'\"")
+                        if spec and not (
+                            spec.startswith("127.0.0.1:") or spec.startswith("[::1]:")
+                        ):
+                            non_loopback_ports.append(f"{svc_name}:{spec}")
+                    ports_indent = None
+    if non_loopback_ports:
+        checks.append(
+            PreflightCheck(
+                name="compose.all_services_loopback_ports",
+                status="ERROR",
+                message=f"Non-loopback published port(s) detected: {', '.join(non_loopback_ports)}.",
+                remediation="Bind published ports strictly to 127.0.0.1:<host>:<container>.",
+            )
+        )
+    else:
+        checks.append(
+            PreflightCheck(
+                name="compose.all_services_loopback_ports",
+                status="PASS",
+                message="All published ports across compose services are bound to loopback.",
             )
         )
 
@@ -855,6 +950,31 @@ def run_preflight_checks(
                 message="CERBERUS_MASTER_KEY_B64 is unset (optional/reserved).",
             )
         )
+
+    # Audit logger secret/token hygiene whenever audit_logger is enabled or values are set
+    for env_key, check_name, desc in (
+        ("CERBERUS_AUDIT_TRIAGE_TOKEN", "audit_triage_token", "CERBERUS_AUDIT_TRIAGE_TOKEN"),
+        ("CERBERUS_AUDIT_READ_TOKEN", "audit_read_token", "CERBERUS_AUDIT_READ_TOKEN"),
+        ("CERBERUS_AUDIT_HMAC_KEY", "audit_hmac_key", "CERBERUS_AUDIT_HMAC_KEY"),
+    ):
+        raw_val = effective_env.get(env_key, "").strip()
+        if raw_val and _is_placeholder(raw_val):
+            checks.append(
+                PreflightCheck(
+                    name=check_name,
+                    status="ERROR",
+                    message=f"{desc} contains a placeholder value.",
+                    remediation=f"Generate a strong random secret for {desc} or leave unset.",
+                )
+            )
+        elif "audit_logger" in service_set or raw_val:
+            checks.append(
+                PreflightCheck(
+                    name=check_name,
+                    status="PASS",
+                    message=f"{desc} does not contain a placeholder.",
+                )
+            )
 
     # Optional static docker-compose.yml hygiene check
     if compose_file is not None:

@@ -775,6 +775,242 @@ def run_api_tests() -> None:
         guard_services = set(guard_store.summarize()["by_service"].keys())
         assert {"rate_budget", "sanitizer", "rag_guard", "egress_filter"}.issubset(guard_services)
 
+        # 15. Wave C HTTP, audit HMAC, middleware, client, and preflight regression proofs
+        from services.artifact_scanner.app import create_artifact_scanner_app as _mk_scan_app
+        from services.broker.app import InMemoryTTLVault as _IMVault, VaultCapacityError as _VCapErr
+        import struct as _struct
+
+        # 15a. artifact_scanner ALLOW logs owasp_llm_id="NONE"
+        sc_store = AuditLogStore(tmp_path / "scan_allow.jsonl")
+        sc_cli = TestClient(_mk_scan_app(audit_store=sc_store))
+        gguf_b64 = base64.b64encode(b"GGUF" + _struct.pack("<I", 3) + b"\x00" * 20).decode("ascii")
+        assert sc_cli.post("/scan-artifact", json={"name": "ok.gguf", "content_b64": gguf_b64}).status_code == 200
+        assert sc_store.query(limit=1)[0]["owasp_llm_id"] == "NONE"
+
+        # 15b. audit_logger single-pass render, nonce CSP, query max_length, optional read_token
+        v_store = AuditLogStore(tmp_path / "viewer_sec.jsonl", hmac_key=b"k" * 32)
+        v_ev = v_store.record(service="sanitizer", action="ALLOW", severity="INFO", reason_code="OK")
+        assert v_store.verify_integrity()[0] is True
+        v_cli = TestClient(create_audit_logger_app(store=v_store, read_token="read-tok-1"))
+        assert v_cli.get("/events").status_code == 403
+        assert v_cli.get("/summary").status_code == 403
+        assert v_cli.get("/viewer").status_code == 403
+        vr = v_cli.get(
+            "/viewer?service=__TOTAL_EVENTS__",
+            headers={"X-Cerberus-Read-Token": "read-tok-1"},
+        )
+        assert vr.status_code == 200
+        assert "'unsafe-inline'" not in vr.headers["content-security-policy"]
+        assert "nonce-" in vr.headers["content-security-policy"]
+        assert 'value="__TOTAL_EVENTS__"' in vr.text
+        assert (
+            v_cli.get(
+                f"/events?service={'a' * 80}",
+                headers={"X-Cerberus-Read-Token": "read-tok-1"},
+            ).status_code
+            == 422
+        )
+
+        # 15c. Broker fail-closed pinning typo, enterprise pinning, zero-TTL 404, agent_id regex
+        old_req = os.environ.get("CERBERUS_REQUIRE_PINNED_FP")
+        old_unp = os.environ.get("CERBERUS_ALLOW_UNPINNED_DEV")
+        old_fp = os.environ.get("TRUSTED_FP_NET_TRIAGE")
+        try:
+            os.environ["CERBERUS_REQUIRE_PINNED_FP"] = "typoo"
+            os.environ["CERBERUS_ALLOW_UNPINNED_DEV"] = "1"
+            os.environ.pop("TRUSTED_FP_NET_TRIAGE", None)
+            b_vault = _IMVault(max_total_bytes=4096)
+            b_cli = TestClient(create_broker_app(vault=b_vault, trust_provider=EnvFingerprintTrustProvider()))
+            b_ing = b_cli.post("/ingest", json={"text": "peer 10.1.2.3:443"}).json()
+            _, b_pub, _ = generate_x25519_keypair_b64()
+            assert b_cli.post("/wrap/net_triage", json={"ingest_id": b_ing["ingest_id"], "agent_pub_b64": b_pub}).status_code == 403
+            assert b_cli.post("/wrap/bad$agent!", json={"ingest_id": b_ing["ingest_id"], "agent_pub_b64": b_pub}).status_code == 400
+            assert b_cli.post("/ingest", json={"text": "x" * 5000}).status_code == 503
+
+            ent_cli = TestClient(
+                create_broker_app(
+                    vault=b_vault,
+                    trust_provider=EnvFingerprintTrustProvider(),
+                    selection=select_runtime_profile("enterprise"),
+                )
+            )
+            os.environ["CERBERUS_REQUIRE_PINNED_FP"] = "0"
+            assert ent_cli.post("/wrap/net_triage", json={"ingest_id": b_ing["ingest_id"], "agent_pub_b64": b_pub}).status_code == 403
+        finally:
+            if old_req is None:
+                os.environ.pop("CERBERUS_REQUIRE_PINNED_FP", None)
+            else:
+                os.environ["CERBERUS_REQUIRE_PINNED_FP"] = old_req
+            if old_unp is None:
+                os.environ.pop("CERBERUS_ALLOW_UNPINNED_DEV", None)
+            else:
+                os.environ["CERBERUS_ALLOW_UNPINNED_DEV"] = old_unp
+            if old_fp is not None:
+                os.environ["TRUSTED_FP_NET_TRIAGE"] = old_fp
+
+        # Zero remaining TTL returns 404 (never extends to 60s)
+        class _ZeroTtlVault(_IMVault):
+            def remaining_ttl(self, ingest_id: str) -> int:
+                return 0
+        z_vault = _ZeroTtlVault()
+        z_cli = TestClient(
+            create_broker_app(
+                vault=z_vault,
+                trust_provider=type("_AllowAll", (), {"verify_agent": lambda self, a, p: None})(),
+            )
+        )
+        z_ing = z_cli.post("/ingest", json={"text": "peer 10.1.2.3:443"}).json()
+        _, z_pub, _ = generate_x25519_keypair_b64()
+        assert z_cli.post("/wrap/net_triage", json={"ingest_id": z_ing["ingest_id"], "agent_pub_b64": z_pub}).status_code == 404
+
+        # 15d. AuditLogStore tampered HMAC fails verify_integrity; bad latency_ms replays safely
+        bad_hmac_path = tmp_path / "tampered_audit.jsonl"
+        t_store = AuditLogStore(bad_hmac_path, hmac_key=b"s" * 32)
+        t_store.record(service="broker", action="ALLOW", severity="INFO")
+        bad_hmac_path.write_text(
+            bad_hmac_path.read_text(encoding="utf-8").replace('"ALLOW"', '"BLOCK"'),
+            encoding="utf-8",
+        )
+        assert t_store.verify_integrity()[0] is False
+        bad_lat_path = tmp_path / "bad_lat.jsonl"
+        bad_lat_path.write_text(
+            json.dumps({"record_type": "event", "event_id": "e1", "service": "s", "action": "ALLOW", "latency_ms": "NaN"}) + "\n",
+            encoding="utf-8",
+        )
+        assert AuditLogStore(bad_lat_path).query(limit=5)[0]["latency_ms"] == 0.0
+
+        # 15e. KryptopyleGuardClient URL checks + guard_turn fails closed on quarantined RAG chunk
+        for bad_url in ("http://user:pass@127.0.0.1:8001", "http://127.0.0.1:8001?x=1", "http://127.0.0.1:8001#f"):
+            try:
+                KryptopyleGuardClient(mode="local", sanitizer_url=bad_url)
+                raise AssertionError(f"Client must reject URL {bad_url}")
+            except ValueError:
+                pass
+        q_turn = guard_client.guard_turn(
+            principal_id="analyst-q",
+            user_text="hello world",
+            rag_chunks=[
+                RetrievalChunk("ok1", "tenant_a", frozenset({"soc"}), "normal chunk"),
+                RetrievalChunk("bad1", "tenant_a", frozenset({"soc"}), "trap CERBERUS_CANARY_TRAP"),
+            ],
+            tenant_id="tenant_a",
+            roles=["soc"],
+        )
+        assert q_turn["allowed"] is False and q_turn["stage"] == "rag_guard"
+
+        # 15f. SecurityAndBodyLimitMiddleware rejects negative Content-Length and sends headers on 413
+        mw_cli = TestClient(create_sanitizer_app())
+        neg_cl = mw_cli.post("/sanitize", content=b'{"text":"a"}', headers={"Content-Type": "application/json", "Content-Length": "-5"})
+        assert neg_cl.status_code == 400
+        assert neg_cl.headers.get("x-frame-options") == "DENY"
+        assert neg_cl.headers.get("referrer-policy") == "no-referrer"
+        big_resp = mw_cli.post("/sanitize", content=b"x" * 2000000, headers={"Content-Type": "application/json"})
+        assert big_resp.status_code == 413
+        assert big_resp.headers.get("x-frame-options") == "DENY"
+        assert big_resp.headers.get("referrer-policy") == "no-referrer"
+
+        # 15g. Preflight catches disabled pinning, non-loopback port on sanitizer, secret leak, placeholder triage token
+        bad_compose = tmp_path / "bad_compose.yml"
+        bad_compose.write_text(
+            "services:\n"
+            "  sanitizer:\n"
+            "    ports:\n"
+            "      - '0.0.0.0:8001:8001'\n"
+            "    environment:\n"
+            "      - NET_TRIAGE_PRIV_B64=leak\n"
+            "  broker:\n"
+            "    ports:\n"
+            "      - '127.0.0.1:8000:8000'\n"
+            "    environment:\n"
+            "      - CERBERUS_REQUIRE_PINNED_FP=0\n"
+            "networks:\n"
+            "  cerberus_internal:\n"
+            "    internal: true\n",
+            encoding="utf-8",
+        )
+        pf_bad = run_preflight_checks(
+            env={"CERBERUS_PROFILE": "homelab_base", "CERBERUS_AUDIT_TRIAGE_TOKEN": "replace_with_token"},
+            services=("sanitizer", "broker", "audit_logger"),
+            compose_file=bad_compose,
+        )
+        pf_errs = {c.name for c in pf_bad.checks if c.status == "ERROR"}
+        assert "compose.broker_pin_env" in pf_errs
+        assert "compose.all_services_loopback_ports" in pf_errs
+        assert "compose.all_services_priv_isolation" in pf_errs
+        assert "audit_triage_token" in pf_errs
+
+        # 16. Wave D HTTP, audit restart persistence, CSP, OpenAPI docs, broker integrity, client & preflight proofs
+        # 16a. AuditLogStore HMAC chain persists cleanly across restarts
+        pers_path = tmp_path / "hmac_persist.jsonl"
+        hs_1 = AuditLogStore(pers_path, hmac_key=b"p" * 32)
+        hs_1.record(service="sanitizer", action="ALLOW", severity="INFO", reason_code="BOOT1")
+        hs_2 = AuditLogStore(pers_path, hmac_key=b"p" * 32)
+        hs_2.record(service="broker", action="BLOCK", severity="MEDIUM", reason_code="BOOT2")
+        assert hs_2.verify_integrity()[0] is True
+        assert AuditLogStore(pers_path, hmac_key=b"p" * 32).verify_integrity()[0] is True
+
+        # 16b. /events?since_minutes=1e12 -> 422, /viewer no inline style= + hardened CSP, /docs -> 404
+        assert (
+            v_cli.get(
+                "/events?since_minutes=1e12",
+                headers={"X-Cerberus-Read-Token": "read-tok-1"},
+            ).status_code
+            == 422
+        )
+        vr_d = v_cli.get("/viewer", headers={"X-Cerberus-Read-Token": "read-tok-1"})
+        assert vr_d.status_code == 200
+        assert "style=" not in vr_d.text
+        assert "object-src 'none'" in vr_d.headers["content-security-policy"]
+        assert "base-uri 'none'" in vr_d.headers["content-security-policy"]
+        assert "frame-ancestors 'none'" in vr_d.headers["content-security-policy"]
+        assert "form-action 'self'" in vr_d.headers["content-security-policy"]
+        assert v_cli.get("/docs").status_code == 404
+        assert sc_cli.get("/docs").status_code == 404
+        assert mw_cli.get("/docs").status_code == 404
+
+        # 16c. Broker rejects empty integrity_hash (fail-closed TOCTOU)
+        empty_hash_vault = _IMVault()
+        eh_ing = empty_hash_vault.ingest("peer 10.1.2.3:443")
+        empty_hash_vault.entries[eh_ing["ingest_id"]]["integrity_hash"] = ""
+        try:
+            empty_hash_vault.resolve_view(eh_ing["ingest_id"], "net_triage")
+            raise AssertionError("Broker vault must fail closed on empty integrity_hash")
+        except PermissionError:
+            pass
+
+        # 16d. guard_turn() does NOT false-positive on chunk_id containing 'quarantined'
+        fp_turn = guard_client.guard_turn(
+            principal_id="analyst-fp",
+            user_text="hello world",
+            rag_chunks=[
+                RetrievalChunk("doc_quarantined_01", "tenant_other", frozenset({"soc"}), "other tenant doc"),
+                RetrievalChunk("ok_doc_02", "tenant_a", frozenset({"soc"}), "normal chunk"),
+            ],
+            tenant_id="tenant_a",
+            roles=["soc"],
+        )
+        assert fp_turn["allowed"] is True and fp_turn["rag_guard"]["approved_count"] == 1
+
+        # 16e. Preflight catches placeholder triage token under mobile_edge and flow-style ports
+        flow_compose = tmp_path / "flow_compose.yml"
+        flow_compose.write_text(
+            "services:\n"
+            "  sanitizer:\n"
+            "    ports: [\"0.0.0.0:8001:8001\"]\n"
+            "networks:\n"
+            "  cerberus_internal:\n"
+            "    internal: true\n",
+            encoding="utf-8",
+        )
+        pf_flow = run_preflight_checks(
+            env={"CERBERUS_PROFILE": "mobile_edge", "CERBERUS_AUDIT_TRIAGE_TOKEN": "replace_with_bad"},
+            services=("sanitizer",),
+            compose_file=flow_compose,
+        )
+        pf_flow_errs = {c.name for c in pf_flow.checks if c.status == "ERROR"}
+        assert "compose.all_services_loopback_ports" in pf_flow_errs
+        assert "audit_triage_token" in pf_flow_errs
+
     print("All FastAPI broker, selector, Ring 1 guard microservices, and secret-isolation tests passed.")
 
 

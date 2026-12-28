@@ -3,11 +3,14 @@
 from __future__ import annotations
 
 import binascii
-import copy
 import hashlib
+import hmac
 import json
+import math
 import os
+import re
 import secrets
+import sys
 import threading
 import time
 from collections import OrderedDict
@@ -25,13 +28,16 @@ from cerberus.crypto import (
     wrap_with_session,
 )
 from cerberus.interfaces import TrustProvider, VaultBackend
-from cerberus.routing import build_scoped_view, ingest_and_route
-from cerberus.sanitizer import QuarantineError
-from cerberus.selector import RuntimeSelection, select_runtime_profile
+from cerberus.routing import DEFAULT_AGENT_SCOPES, build_scoped_view
+from cerberus.sanitizer import QuarantineError, sanitize_single_pass
+from cerberus.selector import DeploymentProfile, RuntimeSelection, select_runtime_profile
 from services._http_guards import SecurityAndBodyLimitMiddleware
 
 TTL_SECONDS = 60
 _DEFAULT_MAX_ENTRIES = 4096
+_DEFAULT_MAX_TOTAL_BYTES = 64 * 1024 * 1024
+_AGENT_ID_RE = re.compile(r"^[a-z0-9_-]{1,64}$")
+_FALSY_VALUES = frozenset({"0", "false", "no"})
 
 
 def _env_truthy(name: str) -> bool:
@@ -68,9 +74,12 @@ class EnvFingerprintTrustProvider:
         require_pinned = (
             True
             if raw_req is None or not raw_req.strip()
-            else raw_req.strip().lower() in {"1", "true", "yes"}
+            else raw_req.strip().lower() not in _FALSY_VALUES
         )
         allow_dev_unpinned = _env_truthy("CERBERUS_ALLOW_UNPINNED_DEV")
+        if os.getenv("CERBERUS_PROFILE", "").strip().lower() == "enterprise":
+            require_pinned = True
+            allow_dev_unpinned = False
 
         # Validate public key encoding & low-order point checks unconditionally
         fp = public_key_fingerprint(agent_pub_b64)
@@ -93,52 +102,110 @@ class EnvFingerprintTrustProvider:
         return None
 
 
-def _compute_entry_hash(result: Dict[str, Any]) -> str:
+def _compute_entry_hash(
+    result: Dict[str, Any],
+    expires_at: float = 0.0,
+    hmac_key: Optional[bytes] = None,
+) -> str:
     payload = {
+        "raw_text": result.get("raw_text"),
+        "spans": result.get("spans"),
         "run_tag": result.get("run_tag"),
         "sanitized_text": result.get("sanitized_text"),
         "vault": result.get("vault"),
         "kinds": result.get("kinds"),
+        "expires_at": round(float(expires_at), 6),
     }
     raw = json.dumps(payload, sort_keys=True, separators=(",", ":")).encode("utf-8")
+    if hmac_key is not None:
+        return hmac.new(hmac_key, raw, hashlib.sha256).hexdigest()
     return hashlib.sha256(raw).hexdigest()
 
 
-class InMemoryTTLVault:
-    """Thread-safe, bounded-LRU, integrity-checked ephemeral 60s TTL in-memory vault."""
+class VaultCapacityError(RuntimeError):
+    """Raised when the in-memory vault byte ceiling cannot be satisfied."""
 
-    def __init__(self, max_entries: int = _DEFAULT_MAX_ENTRIES) -> None:
+
+class InMemoryTTLVault:
+    """Thread-safe, bounded-LRU, byte-capped, HMAC-integrity-checked ephemeral TTL vault."""
+
+    def __init__(
+        self,
+        max_entries: int = _DEFAULT_MAX_ENTRIES,
+        max_total_bytes: int = _DEFAULT_MAX_TOTAL_BYTES,
+    ) -> None:
         self.max_entries = max(1, int(max_entries))
+        self.max_total_bytes = max(4096, int(max_total_bytes))
         self.entries: OrderedDict[str, Dict[str, Any]] = OrderedDict()
+        self._total_bytes: int = 0
+        self._hmac_key: bytes = os.urandom(32)
         self._lock = threading.RLock()
         self.lru_evictions: int = 0
+
+    @staticmethod
+    def _estimate_result_bytes(result: Dict[str, Any]) -> int:
+        size = len(str(result.get("raw_text", "")).encode("utf-8"))
+        size += len(str(result.get("sanitized_text", "")).encode("utf-8"))
+        for k, v in result.get("vault", {}).items():
+            size += len(str(k).encode("utf-8")) + len(str(v).encode("utf-8"))
+        # Account for Python dict/tuple/span object overhead per extracted token
+        size += len(result.get("spans", ())) * 256 + len(result.get("vault", {})) * 256
+        return max(64, size)
 
     def purge_expired(self) -> None:
         with self._lock:
             now = time.monotonic()
             expired_keys = [k for k, v in self.entries.items() if v["expires_at"] <= now]
             for k in expired_keys:
-                self.entries.pop(k, None)
+                removed = self.entries.pop(k, None)
+                if removed is not None:
+                    self._total_bytes = max(0, self._total_bytes - int(removed.get("byte_size", 0)))
 
     def ingest(self, text: str, ttl_seconds: int = TTL_SECONDS) -> Dict[str, Any]:
         if isinstance(ttl_seconds, bool) or int(ttl_seconds) <= 0:
             raise ValueError("ttl_seconds must be a positive integer")
-        result = ingest_and_route(text)
-        if result["quarantined"]:
-            raise QuarantineError(result["reason"] or "Canary trap triggered")
+        san = sanitize_single_pass(text)
+        if san.quarantined:
+            raise QuarantineError(san.quarantine_reason or "Canary trap triggered")
+
+        # Store raw fields without eager scoped_views to prevent multi-GiB RAM amplification
+        result: Dict[str, Any] = {
+            "quarantined": False,
+            "reason": None,
+            "run_tag": san.run_tag,
+            "sanitized_text": san.sanitized_text,
+            "vault": san.vault,
+            "kinds": san.kinds,
+            "spans": san.spans,
+            "raw_text": text,
+        }
+        entry_bytes = self._estimate_result_bytes(result)
+        if entry_bytes > self.max_total_bytes:
+            raise VaultCapacityError("Entry exceeds vault total byte ceiling")
 
         ingest_id = secrets.token_urlsafe(16)
-        integrity_hash = _compute_entry_hash(result)
+        expires_mono = time.monotonic() + int(ttl_seconds)
+        integrity_hash = _compute_entry_hash(
+            result, expires_at=expires_mono, hmac_key=self._hmac_key
+        )
         with self._lock:
             self.purge_expired()
-            while len(self.entries) >= self.max_entries:
-                self.entries.popitem(last=False)
+            while self.entries and (
+                len(self.entries) >= self.max_entries
+                or (self._total_bytes + entry_bytes) > self.max_total_bytes
+            ):
+                _, evicted = self.entries.popitem(last=False)
+                self._total_bytes = max(0, self._total_bytes - int(evicted.get("byte_size", 0)))
                 self.lru_evictions += 1
+            if (self._total_bytes + entry_bytes) > self.max_total_bytes:
+                raise VaultCapacityError("Vault byte capacity exhausted")
             self.entries[ingest_id] = {
-                "expires_at": time.monotonic() + int(ttl_seconds),
+                "expires_at": expires_mono,
                 "integrity_hash": integrity_hash,
+                "byte_size": entry_bytes,
                 "result": result,
             }
+            self._total_bytes += entry_bytes
         return {
             "ingest_id": ingest_id,
             "run_tag": result["run_tag"],
@@ -151,7 +218,7 @@ class InMemoryTTLVault:
             entry = self.entries.get(ingest_id)
             if entry is None:
                 return 0
-            rem = int(entry["expires_at"] - time.monotonic())
+            rem = math.ceil(entry["expires_at"] - time.monotonic())
             return max(0, rem)
 
     def resolve_view(
@@ -170,28 +237,35 @@ class InMemoryTTLVault:
 
             res = entry["result"]
             expected_hash = entry.get("integrity_hash", "")
-            if expected_hash and not secrets.compare_digest(
-                _compute_entry_hash(res).encode("utf-8"),
+            if not expected_hash or not secrets.compare_digest(
+                _compute_entry_hash(
+                    res,
+                    expires_at=entry["expires_at"],
+                    hmac_key=self._hmac_key,
+                ).encode("utf-8"),
                 expected_hash.encode("utf-8"),
             ):
-                self.entries.pop(ingest_id, None)
+                removed = self.entries.pop(ingest_id, None)
+                if removed is not None:
+                    self._total_bytes = max(0, self._total_bytes - int(removed.get("byte_size", 0)))
                 raise PermissionError("Vault entry integrity check failed")
 
             if allowed_kinds_override is not None:
-                return build_scoped_view(
-                    agent_id=norm_agent,
-                    raw_text=res["raw_text"],
-                    run_tag=res["run_tag"],
-                    spans=res["spans"],
-                    vault=res["vault"],
-                    kinds=res["kinds"],
-                    allowed_kinds=allowed_kinds_override,
-                )
-
-            scoped_views = res["scoped_views"]
-            if norm_agent not in scoped_views:
+                allowed_kinds = allowed_kinds_override
+            elif norm_agent in DEFAULT_AGENT_SCOPES:
+                allowed_kinds = DEFAULT_AGENT_SCOPES[norm_agent]
+            else:
                 raise LookupError(f"Unknown agent '{norm_agent}'")
-            return copy.deepcopy(scoped_views[norm_agent])
+
+            return build_scoped_view(
+                agent_id=norm_agent,
+                raw_text=res["raw_text"],
+                run_tag=res["run_tag"],
+                spans=res["spans"],
+                vault=res["vault"],
+                kinds=res["kinds"],
+                allowed_kinds=allowed_kinds,
+            )
 
 
 def create_broker_app(
@@ -212,7 +286,18 @@ def create_broker_app(
         audit_store if audit_store is not None else get_audit_store_from_env()
     )
 
-    service = FastAPI(title="Kryptopyle Key-Wrap Broker", version=__version__)
+    enable_docs = os.getenv("CERBERUS_ENABLE_OPENAPI_DOCS", "").strip().lower() in {
+        "1",
+        "true",
+        "yes",
+    }
+    service = FastAPI(
+        title="Kryptopyle Key-Wrap Broker",
+        version=__version__,
+        docs_url="/docs" if enable_docs else None,
+        redoc_url="/redoc" if enable_docs else None,
+        openapi_url="/openapi.json" if enable_docs else None,
+    )
     service.add_middleware(
         SecurityAndBodyLimitMiddleware,
         max_body_bytes=(active_sel.max_payload_bytes * 2) + 4096,
@@ -222,13 +307,22 @@ def create_broker_app(
     service.state.selection = active_sel
     service.state.audit_store = active_audit
 
+    audit_warn_lock = threading.Lock()
+    last_audit_warn = [0.0]
+
     def _emit_audit(**kwargs: Any) -> None:
         if active_audit is None:
             return
         try:
             active_audit.record(**kwargs)
-        except Exception:
-            pass
+        except Exception as exc:
+            now_m = time.monotonic()
+            with audit_warn_lock:
+                if now_m - last_audit_warn[0] >= 60.0:
+                    last_audit_warn[0] = now_m
+                    sys.stderr.write(
+                        f"[kryptopyle:broker] audit write failed: {type(exc).__name__}\n"
+                    )
 
     def _enforce_edge_service_gate() -> None:
         if not active_sel.is_service_enabled("broker"):
@@ -266,6 +360,18 @@ def create_broker_app(
             )
         try:
             entry = active_vault.ingest(req.text, ttl_seconds=ttl_seconds)
+        except VaultCapacityError as exc:
+            _emit_audit(
+                service="broker",
+                action="RATE_LIMIT",
+                severity="HIGH",
+                owasp_llm_id="LLM10:2025",
+                reason_code="VAULT_CAPACITY",
+                latency_ms=round((time.perf_counter() - t0) * 1000.0, 3),
+            )
+            raise HTTPException(
+                status_code=503, detail="Vault capacity temporarily exhausted"
+            ) from exc
         except QuarantineError as exc:
             _emit_audit(
                 service="broker",
@@ -295,6 +401,8 @@ def create_broker_app(
         t0 = time.perf_counter()
         _enforce_edge_service_gate()
         norm_agent = agent_id.strip().lower()
+        if not _AGENT_ID_RE.fullmatch(norm_agent):
+            raise HTTPException(status_code=400, detail="Invalid agent_id format")
 
         def _audit_wrap_block(severity: str, reason_code: str) -> None:
             _emit_audit(
@@ -315,6 +423,17 @@ def create_broker_app(
         except PermissionError as exc:
             _audit_wrap_block("HIGH", "WRAP_DENIED")
             raise HTTPException(status_code=403, detail=str(exc)) from exc
+
+        if (
+            active_sel.profile == DeploymentProfile.ENTERPRISE
+            and isinstance(active_trust, EnvFingerprintTrustProvider)
+            and norm_agent not in active_trust._trusted_map()
+        ):
+            _audit_wrap_block("HIGH", "WRAP_DENIED")
+            raise HTTPException(
+                status_code=403,
+                detail="Enterprise profile requires pinned TRUSTED_FP_<AGENT>",
+            )
 
         try:
             lease_scopes = active_trust.verify_agent(norm_agent, req.agent_pub_b64)
@@ -346,8 +465,12 @@ def create_broker_app(
         effective_ttl = ttl_seconds
         if hasattr(active_vault, "remaining_ttl"):
             rem = int(active_vault.remaining_ttl(req.ingest_id))  # type: ignore[attr-defined]
-            if rem > 0:
-                effective_ttl = max(1, min(ttl_seconds, rem))
+            if rem <= 0:
+                _audit_wrap_block("LOW", "INGEST_NOT_FOUND")
+                raise HTTPException(
+                    status_code=404, detail="Ingest ID not found or expired"
+                )
+            effective_ttl = max(1, min(ttl_seconds, rem))
 
         try:
             session = create_batch_session(
